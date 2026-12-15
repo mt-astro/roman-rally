@@ -1129,21 +1129,191 @@ def _coadd_uri(missions, dataset_table):
     return next(iter(uri_map.values()))
 
 
-def _save_preview(path, data, position, title):
+def _cutout_pixels(cut, ra, dec):
+    """``(x, y)`` on a ``Cutout2D``, or None when it has no FITS WCS.
+
+    ``x`` is the column and ``y`` the row, matching ``imshow(..., origin='lower')``.
+    """
+    wcs = getattr(cut, "wcs", None)
+    if wcs is None or not hasattr(wcs, "world_to_pixel"):
+        return None
+    from astropy.coordinates import SkyCoord
+
+    coord = SkyCoord(
+        np.atleast_1d(np.asarray(ra, dtype=float)),
+        np.atleast_1d(np.asarray(dec, dtype=float)),
+        unit="deg",
+    )
+    try:
+        x, y = wcs.world_to_pixel(coord)
+    except Exception:
+        return None
+    return np.asarray(x, dtype=float).reshape(-1), np.asarray(y, dtype=float).reshape(-1)
+
+
+def _inside_image(x, y, shape):
+    """Pixels that land on the stamp. One pixel of slack at the border."""
+    ny, nx = shape[:2]
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    return (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & (x >= -0.5)
+        & (x <= nx - 0.5)
+        & (y >= -0.5)
+        & (y <= ny - 0.5)
+    )
+
+
+def _extended_flags(catalog, band=None):
+    columns = [column for column in catalog.columns if str(column).lower().startswith("is_extended")]
+    if band:
+        token = str(band).lower()
+        banded = [column for column in columns if token in str(column).lower()]
+        if banded:
+            columns = banded
+    if not columns:
+        return np.zeros(len(catalog), dtype=bool)
+    column = sorted(columns, key=lambda name: len(str(name)))[0]
+    values = pd.to_numeric(catalog[column], errors="coerce").to_numpy(dtype=float)
+    return np.isfinite(values) & (values != 0)
+
+
+def _catalog_near(catalog, ra, dec, radius_arcsec, band=None):
+    """Catalog rows within ``radius_arcsec`` of one sky position."""
+    empty = pd.DataFrame(columns=["ra", "dec", "sep_arcsec", "extended"])
+    if catalog is None or len(catalog) == 0 or not np.isfinite(ra) or not np.isfinite(dec):
+        return empty
+    ra_name = pick_column(catalog.columns, ("ra",), excludes=("err", "psf", "centroid", "win"))
+    dec_name = pick_column(catalog.columns, ("dec",), excludes=("err", "psf", "centroid", "win"))
+    if ra_name is None or dec_name is None:
+        return empty
+    cra = catalog[ra_name].to_numpy(dtype=float)
+    cdec = catalog[dec_name].to_numpy(dtype=float)
+    sep = separation_deg(ra, dec, cra, cdec) * 3600.0
+    keep = np.isfinite(sep) & (sep <= radius_arcsec)
+    return pd.DataFrame(
+        {
+            "ra": cra[keep],
+            "dec": cdec[keep],
+            "sep_arcsec": sep[keep],
+            "extended": _extended_flags(catalog, band=band)[keep],
+        }
+    )
+
+
+def _overlay_catalog(cut, shape, nearby):
+    """Project nearby catalog rows onto the stamp. None means no WCS."""
+    empty = pd.DataFrame(columns=["x", "y", "sep_arcsec", "extended"])
+    if nearby is None or len(nearby) == 0:
+        return empty
+    pixels = _cutout_pixels(cut, nearby["ra"].to_numpy(), nearby["dec"].to_numpy())
+    if pixels is None:
+        return None
+    x, y = pixels
+    keep = _inside_image(x, y, shape)
+    return pd.DataFrame(
+        {
+            "x": x[keep],
+            "y": y[keep],
+            "sep_arcsec": nearby["sep_arcsec"].to_numpy()[keep],
+            "extended": nearby["extended"].to_numpy()[keep],
+        }
+    )
+
+
+def _marker_if_inside(cut, shape, ra, dec, label):
+    """``(x, y, label)`` when the sky position falls on this stamp.
+
+    Returns ``('no-wcs', None)`` or ``('off', (x, y))`` otherwise.
+    """
+    pixels = _cutout_pixels(cut, ra, dec)
+    if pixels is None:
+        return "no-wcs", None
+    x, y = float(pixels[0][0]), float(pixels[1][0])
+    if not bool(np.asarray(_inside_image(x, y, shape))):
+        return "off", (x, y)
+    return "on", (x, y, label)
+
+
+def _save_preview(path, data, title, measured_xy, center_label, other=None, catalog=None):
+    """PNG with the measured aperture, sky annulus, and on-stamp markers.
+
+    Circle radii use the same nominal 0.11 arcsec/pixel as
+    ``measure_aperture``, so they outline the pixels that were summed.
+    Catalog positions and the other SCAT coordinate use the cutout WCS.
+    A position that misses the stamp is not drawn.
+    """
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     image = _float_image(data)
-    fig, ax = plt.subplots(figsize=(4.2, 4.2))
+    fig, ax = plt.subplots(figsize=(5.2, 5.2))
     finite = image[np.isfinite(image)]
     vmin = vmax = None
     if finite.size:
         vmin, vmax = np.nanpercentile(finite, [5, 99])
     ax.imshow(image, origin="lower", cmap="gray_r", vmin=vmin, vmax=vmax)
-    radius = APERTURE_RADIUS_ARCSEC / NOMINAL_PIXEL_SCALE_ARCSEC
-    ax.add_patch(plt.Circle(position, radius, fill=False, color="C0", lw=0.8))
+    scale = NOMINAL_PIXEL_SCALE_ARCSEC
+    radius = APERTURE_RADIUS_ARCSEC / scale
+    inner = ANNULUS_ARCSEC[0] / scale
+    outer = ANNULUS_ARCSEC[1] / scale
+    x, y = float(measured_xy[0]), float(measured_xy[1])
+    handles = []
+
+    if catalog is not None and len(catalog) > 0:
+        cx = catalog["x"].to_numpy(dtype=float)
+        cy = catalog["y"].to_numpy(dtype=float)
+        close = catalog["sep_arcsec"].to_numpy(dtype=float) <= ANNULUS_ARCSEC[1]
+        extended = catalog["extended"].to_numpy().astype(bool)
+        far = ~close
+
+        def _marks(mask, style, color, size):
+            if not np.any(mask):
+                return
+            ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=0.8)
+
+        _marks(far & ~extended, "+", "c", 5)
+        _marks(far & extended, "s", "c", 4)
+        _marks(close & ~extended, "+", "m", 7)
+        _marks(close & extended, "s", "m", 6)
+        handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
+        handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
+        if np.any(close):
+            handles.append(Line2D([0], [0], marker="+", color="m", lw=0, label=f"within {ANNULUS_ARCSEC[1]:g}\""))
+
+    ax.add_patch(plt.Circle((x, y), outer, fill=False, color="C1", lw=0.7, ls="--"))
+    ax.add_patch(plt.Circle((x, y), inner, fill=False, color="C1", lw=0.7, ls="--"))
+    ax.add_patch(plt.Circle((x, y), radius, fill=False, color="C1", lw=1.1))
+    handles.append(Line2D([0], [0], color="C1", lw=1.1, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
+    handles.append(
+        Line2D(
+            [0],
+            [0],
+            color="C1",
+            lw=0.7,
+            ls="--",
+            label=f"sky {ANNULUS_ARCSEC[0]:g}–{ANNULUS_ARCSEC[1]:g}\"",
+        )
+    )
+    ax.plot(x, y, marker="o", color="C1", ms=3, mfc="none")
+    ax.annotate(center_label, (x, y), textcoords="offset points", xytext=(5, 5), color="C1", fontsize=8)
+
+    if other is not None:
+        ox, oy, olabel = other
+        ax.add_patch(plt.Circle((ox, oy), radius, fill=False, color="C3", lw=0.9))
+        ax.plot(ox, oy, marker="*", color="C3", ms=7)
+        ax.annotate(olabel, (ox, oy), textcoords="offset points", xytext=(5, -8), color="C3", fontsize=8)
+        handles.append(Line2D([0], [0], marker="*", color="C3", lw=0, label=olabel))
+
+    ax.set_xlim(-0.5, image.shape[1] - 0.5)
+    ax.set_ylim(-0.5, image.shape[0] - 0.5)
     ax.set_title(title, fontsize=9)
     ax.set_xlabel("column")
     ax.set_ylabel("row")
+    if handles:
+        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, fontsize=7, frameon=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=120, bbox_inches="tight")
     plt.close(fig)
@@ -1275,6 +1445,27 @@ def verification_cutouts(
                     got = _cutout_arrays(one)
                     arrays.append(got[0] if len(got) == 1 else None)
             asdf_note = _write_asdf(made, outdir / "cutouts" / record.tns_name) if save_asdf else ""
+            catalog = None
+            catalog_file = ""
+            if "catalog_file" in fileset_rows.columns:
+                catalog_file = str(fileset_rows.iloc[0]["catalog_file"] or "")
+            if not catalog_file or catalog_file.lower() == "nan":
+                catalog_file = _product_filename(
+                    missions, one_row, "_cat", band=filter_name(getattr(record, "filters", ""))
+                ) or ""
+            if catalog_file:
+                try:
+                    _log(f"cutout: {record.tns_name} catalog {catalog_file}")
+                    catalog = load_catalog_columns(missions, catalog_file)
+                    _log(f"cutout: {record.tns_name} catalog rows={len(catalog)}")
+                except Exception as exc:
+                    catalog = None
+                    _log(
+                        f"cutout: {record.tns_name} catalog markers skipped: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            else:
+                _log(f"cutout: {record.tns_name} no catalog file; source markers skipped")
             for role, cut in zip(roles, arrays):
                 if cut is None:
                     _log(f"cutout: {record.tns_name} {role} missing")
@@ -1293,9 +1484,55 @@ def verification_cutouts(
                 _log(f"cutout: {record.tns_name} {role} aperture at {position}")
                 measurement = measure_aperture(data, position)
                 png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"
+                band = filter_name(getattr(record, "filters", ""))
+                center_ra = record.host_ra if role == "host" else record.ra
+                center_dec = record.host_dec if role == "host" else record.dec
+                center_label = "host" if role == "host" else "source"
+                other = None
+                if role == "host":
+                    state, marker = _marker_if_inside(cut, data.shape, record.ra, record.dec, "source")
+                elif _has_host(record):
+                    state, marker = _marker_if_inside(
+                        cut, data.shape, record.host_ra, record.host_dec, "host"
+                    )
+                else:
+                    state, marker = "none", None
+                if state == "on":
+                    other = marker
+                    _log(f"cutout: {record.tns_name} {role} counterpart on stamp at {marker[:2]}")
+                elif state == "off":
+                    _log(
+                        f"cutout: {record.tns_name} {role} counterpart off-chip "
+                        f"at x={marker[0]:.1f} y={marker[1]:.1f}"
+                    )
+                elif state == "no-wcs":
+                    _log(f"cutout: {record.tns_name} {role} no cutout WCS; offsets not drawn")
+                overlay = None
+                if state != "no-wcs" and catalog is not None:
+                    nearby = _catalog_near(
+                        catalog, center_ra, center_dec, size_arcsec / 2.0 + 1.0, band=band
+                    )
+                    overlay = _overlay_catalog(cut, data.shape, nearby)
+                    if overlay is None:
+                        _log(f"cutout: {record.tns_name} {role} no cutout WCS; catalog not drawn")
+                        overlay = None
+                    else:
+                        n_close = int(np.count_nonzero(overlay["sep_arcsec"].to_numpy() <= ANNULUS_ARCSEC[1]))
+                        _log(
+                            f"cutout: {record.tns_name} {role} catalog on stamp="
+                            f"{len(overlay)} within annulus={n_close}"
+                        )
                 title = f"{record.tns_name} {role}"
                 _log(f"cutout: {record.tns_name} {role} write {png.name}")
-                _save_preview(png, data, position, title)
+                _save_preview(
+                    png,
+                    data,
+                    title,
+                    position,
+                    center_label,
+                    other=other,
+                    catalog=overlay,
+                )
                 if role == "transient":
                     _apply_limit(transient_matches, record.tns_name, role, measurement, png)
                 else:
@@ -1306,6 +1543,7 @@ def verification_cutouts(
                 )
             if asdf_note:
                 _log(asdf_note)
+            del catalog
             _log(f"cutout: {record.tns_name} finished")
         except Exception as exc:
             import traceback

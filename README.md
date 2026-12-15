@@ -1,6 +1,6 @@
 # roman-rally
 
-Positional crossmatch of SCAT DR1 transients, and the host galaxies already associated in that catalog, to Nancy Grace Roman Space Telescope commissioning imaging. The first test is five sources in the Kepler-field visits (Dataset E). It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when you turn cutouts on, writes a small preview image.
+Positional crossmatch of SCAT DR1 transients, and the host galaxies already associated in that catalog, to Nancy Grace Roman Space Telescope commissioning imaging. The first test is five sources in the Kepler-field visits (Dataset E). It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when you turn cutouts on, writes a preview with the photometric aperture, sky annulus, and nearby catalog sources.
 
 The crossmatch is meant to run on the Roman Research Nexus. A checkout on another machine can still build the candidate list. MAST, astrocut, and roman_datamodels are used only in the later notebook cells.
 
