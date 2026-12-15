@@ -1,0 +1,1145 @@
+"""SCAT DR1 positions against Roman commissioning imaging.
+
+The footprint step uses numpy and pandas only. MAST queries, L4 catalog
+streaming, and cutouts run on the Roman Research Nexus, where astroquery's
+Roman client and astrocut are installed. Those imports happen inside the
+functions that need them so this file can be imported locally.
+
+Each MAST query is one visit. Each catalog is streamed and discarded before
+the next source is opened. Prompt skycell names look like
+``r01087_p_v01001001001001_274p42x3y4_f146``. The 19-digit ``visit_id`` is
+program (5 digits) plus subset (14 digits), so the wildcard is
+``r{visit_id[:5]}_p_v{visit_id[5:]}_*``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+import numpy as np
+import pandas as pd
+
+
+# Coarse prefilter only. A WFI corner can sit farther than this from the
+# visit center; s_region is the real footprint test.
+DEFAULT_MAX_SEP_DEG = 0.25
+DEFAULT_MAX_SOURCES = 5
+DEFAULT_DATASETS = ("E",)
+DEFAULT_MATCH_RADIUS_ARCSEC = 1.0
+DEFAULT_CUTOUT_ARCSEC = 15.0
+
+# Nominal WFI scale. Used to place a 0.4 arcsec aperture on a cutout,
+# not to calibrate fluxes. Lite cutouts do not carry a zeropoint.
+NOMINAL_PIXEL_SCALE_ARCSEC = 0.11
+APERTURE_RADIUS_ARCSEC = 0.4
+ANNULUS_ARCSEC = (2.4, 2.8)
+
+# MAST mission cone searches reject radii above this.
+MAST_MAX_RADIUS_ARCMIN = 30.0
+
+IMAGING_EXPOSURE = "WFI_IMAGE"
+
+_SCAT_COLUMNS = (
+    "tns_name",
+    "ra",
+    "dec",
+    "sptype",
+    "subtype",
+    "host_name",
+    "tentative_host",
+    "host_ra",
+    "host_dec",
+    "host_sep_arcsec",
+)
+
+_PHOT_COLUMNS = (
+    "kron_abmag",
+    "kron_abmag_err",
+    "psf_flux",
+    "psf_flux_err",
+    "aper04_flux",
+    "aper04_flux_err",
+    "is_extended",
+    "phot_columns",
+    "limit_value",
+    "limit_unit",
+    "cutout_flux",
+    "cutout_png",
+)
+
+TRANSIENT_COLUMNS = (
+    "tns_name",
+    "sptype",
+    "subtype",
+    "ra",
+    "dec",
+    "dataset",
+    "visit_id",
+    "filters",
+    "sep_deg",
+    "fileset",
+    "catalog_file",
+    "optical_element",
+    "matched",
+    "match_sep_arcsec",
+    *_PHOT_COLUMNS,
+    "note",
+)
+
+HOST_COLUMNS = (
+    "tns_name",
+    "host_name",
+    "tentative_host",
+    "host_ra",
+    "host_dec",
+    "host_sep_arcsec",
+    "dataset",
+    "visit_id",
+    "fileset",
+    "catalog_file",
+    "optical_element",
+    "matched",
+    "match_sep_arcsec",
+    *_PHOT_COLUMNS,
+    "note",
+)
+
+
+def load_scat(path) -> pd.DataFrame:
+    """Read a SCAT DR1 source table.
+
+    The v2.0.0 file starts with a ``# scat_dr1 v2.0.0`` comment line.
+    Host coordinates are already associated; this module does not assign
+    a new host.
+    """
+    frame = pd.read_csv(path, comment="#")
+    for column in ("ra", "dec", "host_ra", "host_dec", "host_sep_arcsec"):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    if "tns_name" in frame.columns:
+        frame["tns_name"] = frame["tns_name"].astype(str)
+    return frame
+
+
+def visit_id_str(value) -> str:
+    """Return a 19-digit visit id.
+
+    The visit-list CSVs are zero-padded. Reading ``visit_id`` as an integer
+    drops the leading zero, and ``r0`` plus that integer is not a reliable
+    fileSetName. Callers should pass the original text.
+    """
+    text = str(value).strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    if text.isdigit() and len(text) == 18:
+        text = "0" + text
+    return text
+
+
+def load_visits(directory) -> pd.DataFrame:
+    """Load commissioning visit lists A–R.
+
+    ``visits_A (1).csv`` is a duplicate download and is skipped.
+    ``visit_id`` stays a zero-padded string.
+    """
+    frames = []
+    for path in sorted(Path(directory).glob("visits_*.csv")):
+        if "(1)" in path.name:
+            continue
+        frame = pd.read_csv(path, dtype={"visit_id": str})
+        frame["visit_id"] = frame["visit_id"].map(visit_id_str)
+        frame["dataset"] = path.stem.split("_")[-1]
+        frames.append(frame)
+    if not frames:
+        raise FileNotFoundError(f"no visit lists in {directory}")
+    visits = pd.concat(frames, ignore_index=True)
+    for column in ("wfi_cen_ra", "wfi_cen_dec", "pa_v3"):
+        if column in visits.columns:
+            visits[column] = pd.to_numeric(visits[column], errors="coerce")
+    return visits
+
+
+def separation_deg(ra1, dec1, ra2, dec2):
+    """Great-circle separation in degrees. Inputs are degrees and broadcast."""
+    ra1 = np.deg2rad(np.asarray(ra1, dtype=float))
+    dec1 = np.deg2rad(np.asarray(dec1, dtype=float))
+    ra2 = np.deg2rad(np.asarray(ra2, dtype=float))
+    dec2 = np.deg2rad(np.asarray(dec2, dtype=float))
+    dra = ra2 - ra1
+    a = (
+        np.sin((dec2 - dec1) / 2.0) ** 2
+        + np.cos(dec1) * np.cos(dec2) * np.sin(dra / 2.0) ** 2
+    )
+    return np.rad2deg(2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0))))
+
+
+def _empty_frame(columns) -> pd.DataFrame:
+    return pd.DataFrame(columns=list(columns))
+
+
+_CANDIDATE_COLUMNS = list(_SCAT_COLUMNS) + [
+    "dataset",
+    "visit_id",
+    "filters",
+    "start_utc",
+    "sep_deg",
+    "wfi_cen_ra",
+    "wfi_cen_dec",
+]
+
+
+def candidate_sources(
+    scat,
+    visits,
+    max_sep_deg=DEFAULT_MAX_SEP_DEG,
+    datasets=DEFAULT_DATASETS,
+    max_sources=DEFAULT_MAX_SOURCES,
+    exposure_type=IMAGING_EXPOSURE,
+) -> pd.DataFrame:
+    """Closest imaging visit for each SCAT source, then the nearest few.
+
+    ``datasets`` is a letter or a sequence of letters (default ``E``).
+    ``max_sources`` trims the result after the separation cut. ``None``
+    keeps every source inside ``max_sep_deg``.
+
+    Separations are computed in chunks. The SCAT table is about 10^3 rows;
+    a full TNS list against every visit is much larger, and this should
+    not allocate that cross product at once.
+    """
+    if isinstance(datasets, str):
+        datasets = (datasets,)
+
+    imaging = visits.loc[visits["exposure_type"] == exposure_type].copy()
+    if datasets is not None:
+        imaging = imaging.loc[imaging["dataset"].isin(list(datasets))]
+    imaging = imaging.sort_values(["dataset", "visit_id"]).reset_index(drop=True)
+    if imaging.empty:
+        return _empty_frame(_CANDIDATE_COLUMNS)
+
+    usable = scat.loc[np.isfinite(scat["ra"]) & np.isfinite(scat["dec"])].reset_index(drop=True)
+    if usable.empty:
+        return _empty_frame(_CANDIDATE_COLUMNS)
+
+    visit_ra = imaging["wfi_cen_ra"].to_numpy(dtype=float)
+    visit_dec = imaging["wfi_cen_dec"].to_numpy(dtype=float)
+    src_ra = usable["ra"].to_numpy(dtype=float)
+    src_dec = usable["dec"].to_numpy(dtype=float)
+    nearest_sep = np.empty(len(usable), dtype=float)
+    nearest_index = np.empty(len(usable), dtype=int)
+
+    for start in range(0, len(usable), 500):
+        stop = min(len(usable), start + 500)
+        sep = separation_deg(
+            src_ra[start:stop, None],
+            src_dec[start:stop, None],
+            visit_ra[None, :],
+            visit_dec[None, :],
+        )
+        index = np.argmin(sep, axis=1)
+        nearest_index[start:stop] = index
+        nearest_sep[start:stop] = sep[np.arange(stop - start), index]
+
+    keep = nearest_sep <= max_sep_deg
+    rows = []
+    for i in np.flatnonzero(keep):
+        source = usable.iloc[int(i)]
+        visit = imaging.iloc[int(nearest_index[i])]
+        row = {column: source[column] if column in source.index else np.nan for column in _SCAT_COLUMNS}
+        row.update(
+            {
+                "dataset": visit["dataset"],
+                "visit_id": visit_id_str(visit["visit_id"]),
+                "filters": visit["filters"],
+                "start_utc": visit["start_utc"],
+                "sep_deg": float(nearest_sep[i]),
+                "wfi_cen_ra": float(visit["wfi_cen_ra"]),
+                "wfi_cen_dec": float(visit["wfi_cen_dec"]),
+            }
+        )
+        rows.append(row)
+
+    if not rows:
+        return _empty_frame(_CANDIDATE_COLUMNS)
+
+    out = pd.DataFrame(rows)
+    out = out.sort_values(["sep_deg", "tns_name"], kind="mergesort").reset_index(drop=True)
+    if max_sources is not None:
+        out = out.iloc[: int(max_sources)].reset_index(drop=True)
+    return out
+
+
+def skycell_fileset_pattern(visit_id) -> str:
+    """Prompt L3/L4 fileSetName wildcard for one visit.
+
+    Example: visit ``0108701001001001001`` -> ``r01087_p_v01001001001001_*``.
+    """
+    text = visit_id_str(visit_id)
+    if not text.isdigit() or len(text) != 19:
+        raise ValueError(f"visit_id must be 19 digits, got {visit_id!r}")
+    return f"r{text[:5]}_p_v{text[5:]}_*"
+
+
+def filter_name(filters):
+    """``F146×2`` -> ``F146``. Prism and grism visits are returned too."""
+    match = re.search(r"(F\d{3}|PRISM|GRISM)", str(filters), flags=re.IGNORECASE)
+    if match is None:
+        return None
+    return match.group(1).upper()
+
+
+def _unwrap_ra(ra, origin):
+    ra = np.asarray(ra, dtype=float)
+    origin = float(origin)
+    return origin + (ra - origin + 180.0) % 360.0 - 180.0
+
+
+def polygon_vertices(s_region):
+    """STC-S footprint as an (N, 2) array of RA, Dec degrees, or None."""
+    if s_region is None:
+        return None
+    text = str(s_region).strip()
+    if text.lower() in {"", "nan", "none", "--", "masked"}:
+        return None
+    numbers = re.findall(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?", text)
+    if len(numbers) < 6 or len(numbers) % 2:
+        return None
+    values = np.asarray(numbers, dtype=float)
+    return np.column_stack([values[0::2], values[1::2]])
+
+
+def _point_in_polygon(x, y, xs, ys) -> bool:
+    """Even-odd test. ``x``/``y`` are already in a local tangent plane."""
+    inside = False
+    j = len(xs) - 1
+    for i in range(len(xs)):
+        yi, yj = ys[i], ys[j]
+        xi, xj = xs[i], xs[j]
+        crosses = (yi > y) != (yj > y)
+        if crosses and (yj != yi):
+            x_cross = (xj - xi) * (y - yi) / (yj - yi) + xi
+            if x < x_cross:
+                inside = not inside
+        j = i
+    return inside
+
+
+def footprint_contains(ra, dec, vertices) -> bool:
+    """True if (ra, dec) in degrees lies inside a small footprint polygon.
+
+    Vertices are projected onto a tangent plane about the polygon. That is
+    appropriate for one skycell, not for a hemisphere-sized region.
+    """
+    origin = _unwrap_ra(vertices[:, 0], vertices[0, 0]).mean()
+    dra = _unwrap_ra(vertices[:, 0], origin) - origin
+    dec0 = float(np.mean(vertices[:, 1]))
+    xs = dra * np.cos(np.deg2rad(dec0))
+    ys = vertices[:, 1] - dec0
+    px = (_unwrap_ra(ra, origin) - origin) * np.cos(np.deg2rad(dec0))
+    py = float(dec) - dec0
+    return _point_in_polygon(float(px), float(py), xs, ys)
+
+
+def _polygon_area(vertices) -> float:
+    origin = _unwrap_ra(vertices[:, 0], vertices[0, 0]).mean()
+    dra = _unwrap_ra(vertices[:, 0], origin) - origin
+    dec0 = float(np.mean(vertices[:, 1]))
+    xs = dra * np.cos(np.deg2rad(dec0))
+    ys = vertices[:, 1] - dec0
+    return float(0.5 * np.abs(np.dot(xs, np.roll(ys, -1)) - np.dot(ys, np.roll(xs, -1))))
+
+
+def _colnames(table):
+    if hasattr(table, "colnames"):
+        return list(table.colnames)
+    return list(getattr(table, "columns", []))
+
+
+def _cell(row, name):
+    names = _colnames(row) if hasattr(row, "colnames") else None
+    if names is not None and name not in names:
+        try:
+            if name not in row.colnames:
+                return None
+        except Exception:
+            return None
+    try:
+        value = row[name]
+    except Exception:
+        return None
+    try:
+        if np.ma.is_masked(value):
+            return None
+    except Exception:
+        pass
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return value
+
+
+def _query_criteria(missions, **kwargs):
+    """Call ``query_criteria``, dropping ``select_cols`` once if it is rejected.
+
+    Column sets differ slightly between the Nexus astroquery build and the
+    public client. ``s_region`` is what the footprint test needs; the default
+    column set on Nexus already includes it.
+    """
+    try:
+        return missions.query_criteria(**kwargs)
+    except Exception as exc:
+        if "select_cols" not in kwargs:
+            raise
+        message = str(exc).lower()
+        if "column" not in message and "select" not in message and "field" not in message:
+            raise
+        kwargs = dict(kwargs)
+        kwargs.pop("select_cols", None)
+        return missions.query_criteria(**kwargs)
+
+
+def _mast_radius():
+    import astropy.units as u
+
+    return MAST_MAX_RADIUS_ARCMIN * u.arcmin
+
+
+def _skycoord(ra, dec):
+    from astropy.coordinates import SkyCoord
+
+    return SkyCoord(ra=float(ra) * u_deg(), dec=float(dec) * u_deg(), frame="icrs")
+
+
+def u_deg():
+    import astropy.units as u
+
+    return u.deg
+
+
+_SELECT_COLS = [
+    "visit_id",
+    "optical_element",
+    "exposure_type",
+    "detector",
+    "productLevel",
+    "s_region",
+]
+
+
+def query_skycell_datasets(missions, visit_id, ra, dec):
+    """Datasets for one visit near one coordinate.
+
+    The cone radius is the MAST maximum, 30 arcmin. A skycell center can
+    sit that far from a source that is still on the skycell. Rows are
+    filtered with ``s_region`` afterwards.
+
+    ``visit_id`` is included when the service accepts it. Prompt skycell
+    rows are not always tagged with it, so an empty result is retried
+    with the fileSetName wildcard alone, then without the cone.
+    """
+    pattern = skycell_fileset_pattern(visit_id)
+    coord = _skycoord(ra, dec)
+    radius = _mast_radius()
+    queries = (
+        {"visit_id": visit_id_str(visit_id), "fileSetName": pattern, "coordinates": coord, "radius": radius},
+        {"fileSetName": pattern, "coordinates": coord, "radius": radius},
+        {"fileSetName": pattern, "limit": 500},
+    )
+    last_error = None
+    for extra in queries:
+        try:
+            table = _query_criteria(missions, select_cols=list(_SELECT_COLS), **extra)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if table is not None and len(table) > 0:
+            return table, pattern, None
+    if last_error is not None:
+        return None, pattern, f"{type(last_error).__name__}: {last_error}"
+    return None, pattern, f"no skycell dataset for {pattern}"
+
+
+def choose_skycell(datasets, ra, dec, filters):
+    """Pick one fileSetName whose footprint contains the coordinate.
+
+    Returns ``(file_set_name, one_row_table, note)``. Prefer the visit
+    filter (``F146`` in ``F146×2``) and, among overlaps, the smallest polygon.
+    """
+    if datasets is None or len(datasets) == 0:
+        return None, None, "no skycell dataset"
+
+    band = filter_name(filters)
+    parsed = []
+    unparsed = []
+    names = _colnames(datasets)
+    has_region = "s_region" in names
+    for index in range(len(datasets)):
+        row = datasets[index]
+        vertices = polygon_vertices(_cell(row, "s_region")) if has_region else None
+        if vertices is None:
+            unparsed.append(index)
+        else:
+            parsed.append(index)
+
+    if parsed:
+        containing = [
+            index
+            for index in parsed
+            if footprint_contains(ra, dec, polygon_vertices(_cell(datasets[index], "s_region")))
+        ]
+        if not containing:
+            return None, None, f"coordinate is outside s_region ({len(datasets)} datasets)"
+        pool = containing
+        footprint_note = ""
+    else:
+        pool = unparsed
+        footprint_note = "s_region unavailable; cone-search dataset kept"
+
+    def sort_key(index):
+        row = datasets[index]
+        fileset = str(_cell(row, "fileSetName") or "")
+        optical = str(_cell(row, "optical_element") or "")
+        band_miss = 1
+        if band is not None:
+            token = band.lower()
+            band_miss = 0 if (token in fileset.lower() or token in optical.lower()) else 1
+        vertices = polygon_vertices(_cell(row, "s_region")) if has_region else None
+        area = _polygon_area(vertices) if vertices is not None else np.inf
+        return (band_miss, area, fileset)
+
+    # If the filter token misses every row, still take the smallest footprint.
+    chosen = min(pool, key=sort_key)
+    fileset = str(_cell(datasets[chosen], "fileSetName"))
+    one = datasets[chosen : chosen + 1]
+    return fileset, one, footprint_note
+
+
+def _keep_catalog_column(name) -> bool:
+    low = str(name).lower()
+    if low in {"ra", "dec", "label"}:
+        return True
+    return low.startswith(("is_extended", "kron", "psf", "aper04"))
+
+
+def _as_dataframe(product) -> pd.DataFrame:
+    if isinstance(product, pd.DataFrame):
+        return product
+    if hasattr(product, "to_pandas"):
+        return product.to_pandas()
+    if isinstance(product, (str, Path)):
+        return pd.read_parquet(product)
+    return pd.DataFrame(product)
+
+
+def load_catalog_columns(missions, filename) -> pd.DataFrame:
+    """Stream one catalog and drop every column the match does not use.
+
+    ``MastMissions.get_product`` materializes the full parquet (a single
+    detector catalog in the tutorials has ~1e5 rows). Subset immediately
+    and do not concatenate catalogs.
+    """
+    product = missions.get_product(filename)
+    frame = _as_dataframe(product)
+    columns = [column for column in frame.columns if _keep_catalog_column(column)]
+    slim = frame.loc[:, columns].copy()
+    del frame, product
+    return slim
+
+
+def _product_filename(missions, dataset_table, suffix, band=None):
+    products = missions.get_product_list(dataset_table)
+    filtered = missions.filter_products(products, file_suffix=suffix)
+    if filtered is None or len(filtered) == 0:
+        if "filename" not in _colnames(products):
+            return None
+        names = [str(_cell(products[i], "filename") or "") for i in range(len(products))]
+        keep = [
+            i
+            for i, name in enumerate(names)
+            if name.endswith(suffix + ".parquet") or name.endswith(suffix + ".asdf") or f"_{suffix[1:]}" in name
+        ]
+        if not keep:
+            return None
+        filtered = products[keep]
+    filenames = [str(_cell(filtered[i], "filename") or "") for i in range(len(filtered))]
+    if band:
+        token = band.lower()
+        banded = [name for name in filenames if token in name.lower()]
+        if banded:
+            filenames = banded
+    return filenames[0] if filenames else None
+
+
+def pick_column(columns, includes, band=None, excludes=()):
+    """Shortest column whose name contains every token in ``includes``.
+
+    PSF-matched columns (``f146m``) and ``forced_`` measurements are skipped
+    when an unforced, unmatched column exists. ``band`` (for example
+    ``F146``) breaks ties when the catalog is multi-band.
+    """
+    hits = []
+    for column in columns:
+        low = str(column).lower()
+        if any(token not in low for token in includes):
+            continue
+        if any(token in low for token in excludes):
+            continue
+        if re.search(r"f\d{3}m", low):
+            continue
+        hits.append(column)
+    if not hits:
+        return None
+    if band:
+        token = band.lower()
+        banded = [column for column in hits if token in str(column).lower()]
+        if banded:
+            hits = banded
+    unforced = [column for column in hits if not str(column).lower().startswith("forced")]
+    if unforced:
+        hits = unforced
+    hits.sort(key=lambda column: (len(str(column)), str(column)))
+    return hits[0]
+
+
+def _scalar(value):
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    try:
+        if pd.isna(value):
+            return np.nan
+    except Exception:
+        pass
+    return value
+
+
+def photometry_fields(row, band=None) -> dict:
+    """Kron AB mag, PSF flux, and aper04 flux from one catalog row.
+
+    Missing columns stay NaN. ``phot_columns`` records the names that were
+    used so a first Nexus run can show whether the file was banded
+    (``aper04_f146_flux``) or not (``aper04_flux``).
+    """
+    empty = {
+        "kron_abmag": np.nan,
+        "kron_abmag_err": np.nan,
+        "psf_flux": np.nan,
+        "psf_flux_err": np.nan,
+        "aper04_flux": np.nan,
+        "aper04_flux_err": np.nan,
+        "is_extended": np.nan,
+        "phot_columns": "",
+    }
+    if row is None:
+        return empty
+    columns = list(row.index)
+    specs = (
+        ("kron_abmag", ("kron", "abmag"), ("err",)),
+        ("kron_abmag_err", ("kron", "abmag", "err"), ()),
+        ("psf_flux", ("psf", "flux"), ("err", "flag", "gof")),
+        ("psf_flux_err", ("psf", "flux", "err"), ("flag", "gof")),
+        ("aper04_flux", ("aper04", "flux"), ("err",)),
+        ("aper04_flux_err", ("aper04", "flux", "err"), ()),
+    )
+    used = []
+    for key, includes, excludes in specs:
+        column = pick_column(columns, includes, band=band, excludes=excludes)
+        used.append(f"{key}={column or 'missing'}")
+        if column is None:
+            continue
+        empty[key] = _scalar(row[column])
+    extended = [
+        column for column in columns if str(column).lower().startswith("is_extended")
+    ]
+    if band and extended:
+        token = band.lower()
+        banded = [column for column in extended if token in str(column).lower()]
+        if banded:
+            extended = banded
+    if extended:
+        column = sorted(extended, key=lambda name: len(str(name)))[0]
+        empty["is_extended"] = _scalar(row[column])
+        used.append(f"is_extended={column}")
+    empty["phot_columns"] = ", ".join(used)
+    return empty
+
+
+def nearest_catalog_row(catalog, ra, dec, radius_arcsec):
+    """Nearest catalog row within ``radius_arcsec``, or ``(None, nan)``."""
+    if catalog is None or len(catalog) == 0 or not np.isfinite(ra) or not np.isfinite(dec):
+        return None, np.nan
+    ra_name = pick_column(catalog.columns, ("ra",), excludes=("err", "psf", "centroid", "win"))
+    dec_name = pick_column(catalog.columns, ("dec",), excludes=("err", "psf", "centroid", "win"))
+    # pick_column requires every token. "ra" as a single token matches "ra"
+    # but also "ra_centroid" unless excluded. Exact names win by shortest length.
+    if ra_name is None or dec_name is None:
+        raise RuntimeError("catalog has no ra/dec column")
+    sep = separation_deg(ra, dec, catalog[ra_name].to_numpy(dtype=float), catalog[dec_name].to_numpy(dtype=float))
+    sep_arcsec = sep * 3600.0
+    sep_arcsec = np.where(np.isfinite(sep_arcsec), sep_arcsec, np.inf)
+    index = int(np.argmin(sep_arcsec))
+    if not np.isfinite(sep_arcsec[index]) or sep_arcsec[index] > radius_arcsec:
+        return None, np.nan
+    return catalog.iloc[index], float(sep_arcsec[index])
+
+
+def _blank_photometry():
+    return {
+        "matched": False,
+        "match_sep_arcsec": np.nan,
+        **photometry_fields(None),
+        "limit_value": np.nan,
+        "limit_unit": "",
+        "cutout_flux": np.nan,
+        "cutout_png": "",
+        "note": "",
+    }
+
+
+def _field(row, name):
+    """Series, mapping, or itertuples() record."""
+    if isinstance(row, dict):
+        return row[name]
+    try:
+        return row[name]
+    except Exception:
+        return getattr(row, name)
+
+
+def _has_host(row) -> bool:
+    try:
+        ra = float(_field(row, "host_ra"))
+        dec = float(_field(row, "host_dec"))
+    except (TypeError, ValueError):
+        return False
+    return bool(np.isfinite(ra) and np.isfinite(dec))
+
+
+def crossmatch_candidates(missions, candidates, match_radius_arcsec=DEFAULT_MATCH_RADIUS_ARCSEC):
+    """Match each candidate, and its SCAT host, to one skycell catalog.
+
+    The most recently opened catalog is reused when the next source needs
+    the same file. Two catalogs are never held at once.
+    """
+    transient_rows = []
+    host_rows = []
+    cache_name = None
+    cache_frame = None
+
+    if candidates is None or len(candidates) == 0:
+        return _empty_frame(TRANSIENT_COLUMNS), _empty_frame(HOST_COLUMNS)
+
+    for record in candidates.itertuples(index=False):
+        band = filter_name(getattr(record, "filters", ""))
+        transient = {
+            "tns_name": record.tns_name,
+            "sptype": getattr(record, "sptype", ""),
+            "subtype": getattr(record, "subtype", ""),
+            "ra": record.ra,
+            "dec": record.dec,
+            "dataset": record.dataset,
+            "visit_id": visit_id_str(record.visit_id),
+            "filters": record.filters,
+            "sep_deg": record.sep_deg,
+            "fileset": "",
+            "catalog_file": "",
+            "optical_element": "",
+            **_blank_photometry(),
+        }
+        host = None
+        try:
+            datasets, pattern, query_note = query_skycell_datasets(
+                missions, record.visit_id, record.ra, record.dec
+            )
+            fileset, one_row, choose_note = choose_skycell(
+                datasets, record.ra, record.dec, record.filters
+            )
+            if not fileset:
+                transient["note"] = query_note or choose_note or f"no skycell dataset for {pattern}"
+                print(f"{record.tns_name}: {transient['note']}")
+            else:
+                note = choose_note or ""
+                transient["fileset"] = fileset
+                transient["optical_element"] = str(_cell(one_row[0], "optical_element") or "")
+                filename = _product_filename(missions, one_row, "_cat", band=band)
+                if not filename:
+                    transient["note"] = f"no _cat product in {fileset}"
+                    print(f"{record.tns_name}: {transient['note']}")
+                else:
+                    transient["catalog_file"] = filename
+                    if filename != cache_name:
+                        cache_frame = load_catalog_columns(missions, filename)
+                        cache_name = filename
+                    matched, sep = nearest_catalog_row(
+                        cache_frame, record.ra, record.dec, match_radius_arcsec
+                    )
+                    _fill_match(transient, matched, sep, band, match_radius_arcsec)
+                    if note:
+                        transient["note"] = (transient["note"] + "; " + note).strip("; ")
+                    print(
+                        f"{record.tns_name}: {fileset} transient "
+                        f"{'match' if transient['matched'] else 'no match'} "
+                        f"({cache_frame.shape[0]} rows)"
+                    )
+                    if _has_host(record):
+                        host = _host_row(record, transient, "")
+                        host_match, host_sep = nearest_catalog_row(
+                            cache_frame, record.host_ra, record.host_dec, match_radius_arcsec
+                        )
+                        _fill_match(host, host_match, host_sep, band, match_radius_arcsec)
+                        if note:
+                            host["note"] = (host["note"] + "; " + note).strip("; ")
+                        print(
+                            f"    host {record.host_name}: "
+                            f"{'match' if host['matched'] else 'no match'}"
+                        )
+            if host is None and _has_host(record):
+                host = _host_row(record, transient, transient["note"])
+        except Exception as exc:
+            transient["note"] = f"{type(exc).__name__}: {exc}"
+            print(f"{record.tns_name}: {transient['note']}")
+            if host is None and _has_host(record):
+                host = _host_row(record, transient, transient["note"])
+        transient_rows.append(transient)
+        if host is not None:
+            host_rows.append(host)
+
+    del cache_frame
+    return pd.DataFrame(transient_rows, columns=list(TRANSIENT_COLUMNS)), pd.DataFrame(
+        host_rows, columns=list(HOST_COLUMNS)
+    )
+
+
+def _fill_match(row, matched, sep_arcsec, band, radius_arcsec):
+    if matched is None:
+        row["matched"] = False
+        row["match_sep_arcsec"] = np.nan
+        row["note"] = f"no catalog source within {radius_arcsec:g} arcsec"
+        row.update(photometry_fields(None))
+        row["limit_value"] = np.nan
+        row["limit_unit"] = ""
+        row["cutout_flux"] = np.nan
+        row["cutout_png"] = ""
+        return
+    row["matched"] = True
+    row["match_sep_arcsec"] = sep_arcsec
+    row.update(photometry_fields(matched, band=band))
+    row["note"] = ""
+
+
+def _host_row(record, transient, note) -> dict:
+    phot = _blank_photometry()
+    phot["note"] = note
+    return {
+        "tns_name": record.tns_name,
+        "host_name": record.host_name,
+        "tentative_host": record.tentative_host,
+        "host_ra": record.host_ra,
+        "host_dec": record.host_dec,
+        "host_sep_arcsec": record.host_sep_arcsec,
+        "dataset": transient.get("dataset", getattr(record, "dataset", "")),
+        "visit_id": transient.get("visit_id", visit_id_str(record.visit_id)),
+        "fileset": transient.get("fileset", ""),
+        "catalog_file": transient.get("catalog_file", ""),
+        "optical_element": transient.get("optical_element", ""),
+        **phot,
+    }
+
+
+def write_tables(directory, candidates=None, transient=None, host=None):
+    """Write CSV products. ``visit_id`` is text, so the leading zero survives."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    written = []
+    if candidates is not None:
+        path = directory / "candidates.csv"
+        candidates.to_csv(path, index=False)
+        written.append(path)
+    if transient is not None:
+        path = directory / "transient_matches.csv"
+        transient.to_csv(path, index=False)
+        written.append(path)
+    if host is not None:
+        path = directory / "host_matches.csv"
+        host.to_csv(path, index=False)
+        written.append(path)
+    return written
+
+
+def read_match_tables(directory):
+    """Reload match tables written by :func:`write_tables`."""
+    directory = Path(directory)
+    kwargs = {"dtype": {"visit_id": str, "tns_name": str, "fileset": str, "catalog_file": str}}
+    return (
+        pd.read_csv(directory / "transient_matches.csv", **kwargs),
+        pd.read_csv(directory / "host_matches.csv", **kwargs),
+    )
+
+
+def measure_aperture(data, position, pixel_scale_arcsec=NOMINAL_PIXEL_SCALE_ARCSEC):
+    """0.4 arcsec aperture sum and a 5-sigma limit on a cutout array.
+
+    Sky is the median in a 2.4–2.8 arcsec annulus. The limit is
+    ``5 * robust_rms * sqrt(aperture area)`` in image units. Lite ASDF
+    cutouts do not include a photometric zeropoint, so AB mag is left blank.
+    """
+    from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
+
+    image = np.array(data, dtype=float, copy=True)
+    if np.ma.isMaskedArray(data):
+        image = np.where(np.ma.getmaskarray(data), np.nan, image)
+    x, y = float(position[0]), float(position[1])
+    radius = APERTURE_RADIUS_ARCSEC / pixel_scale_arcsec
+    inner = ANNULUS_ARCSEC[0] / pixel_scale_arcsec
+    outer = ANNULUS_ARCSEC[1] / pixel_scale_arcsec
+    annulus = CircularAnnulus((x, y), r_in=inner, r_out=outer)
+    try:
+        ann_mask = annulus.to_mask(method="center")
+    except Exception:
+        ann_mask = annulus.to_mask(method="exact")
+    sky_values = np.asarray(ann_mask.get_values(image), dtype=float)
+    sky_values = sky_values[np.isfinite(sky_values)]
+    result = {
+        "cutout_flux": np.nan,
+        "limit_value": np.nan,
+        "limit_unit": "image",
+        "note": "",
+    }
+    if sky_values.size < 10:
+        result["note"] = "too few sky pixels in the cutout annulus"
+        return result
+    sky = float(np.median(sky_values))
+    rms = float(1.4826 * np.median(np.abs(sky_values - sky)))
+    if not np.isfinite(rms) or rms <= 0:
+        result["note"] = "sky rms is zero"
+        return result
+    work = image - sky
+    aperture = CircularAperture((x, y), r=radius)
+    phot = aperture_photometry(work, aperture, mask=~np.isfinite(image))
+    result["cutout_flux"] = float(phot["aperture_sum"][0])
+    result["limit_value"] = float(5.0 * rms * np.sqrt(np.pi * radius ** 2))
+    return result
+
+
+def _cutout_position(cutout_2d, shape):
+    position = getattr(cutout_2d, "position_cutout", None)
+    if position is None:
+        return (shape[1] / 2.0, shape[0] / 2.0)
+    if hasattr(position, "x") and hasattr(position, "y"):
+        return (float(position.x), float(position.y))
+    position = np.asarray(position, dtype=float).reshape(-1)
+    return (float(position[0]), float(position[1]))
+
+
+def _open_cutout(uri, coordinates, size_pix):
+    from astrocut import ASDFCutout
+
+    try:
+        return ASDFCutout(uri, coordinates, size_pix, lite=True)
+    except TypeError:
+        return ASDFCutout(uri, coordinates, size_pix)
+
+
+def _cutout_arrays(made):
+    groups = getattr(made, "cutouts", None)
+    if isinstance(groups, dict) and "cutout" in groups:
+        return list(groups["cutout"])
+    if groups is not None:
+        return list(groups)
+    raise RuntimeError("ASDFCutout returned no cutouts")
+
+
+def _coadd_uri(missions, dataset_table):
+    products = missions.get_product_list(dataset_table)
+    filtered = missions.filter_products(products, file_suffix="_coadd")
+    if filtered is None or len(filtered) == 0:
+        raise RuntimeError("no _coadd product for this skycell")
+    uri_map = missions.get_cloud_uri_map(filtered, full_url=True, include_bucket=False)
+    return next(iter(uri_map.values()))
+
+
+def _save_preview(path, data, position, title):
+    import matplotlib.pyplot as plt
+
+    image = np.array(data, dtype=float, copy=False)
+    fig, ax = plt.subplots(figsize=(4.2, 4.2))
+    finite = image[np.isfinite(image)]
+    vmin = vmax = None
+    if finite.size:
+        vmin, vmax = np.nanpercentile(finite, [5, 99])
+    ax.imshow(image, origin="lower", cmap="gray_r", vmin=vmin, vmax=vmax)
+    radius = APERTURE_RADIUS_ARCSEC / NOMINAL_PIXEL_SCALE_ARCSEC
+    ax.add_patch(plt.Circle(position, radius, fill=False, color="C0", lw=0.8))
+    ax.set_title(title, fontsize=9)
+    ax.set_xlabel("column")
+    ax.set_ylabel("row")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _write_asdf(made, stem_path):
+    iterator = getattr(made, "iter_asdf_cutouts", None)
+    if iterator is None:
+        return "ASDF write is unavailable on this astrocut; PNG only"
+    written = []
+    for index, obj in enumerate(iterator()):
+        dest = stem_path.parent / f"{stem_path.name}_{index}.asdf"
+        if hasattr(obj, "write_to"):
+            obj.write_to(dest)
+        elif hasattr(obj, "write"):
+            obj.write(dest)
+        else:
+            return "cutout object has no write method; PNG only"
+        written.append(dest.name)
+    if not written:
+        return "iter_asdf_cutouts was empty; PNG only"
+    return "wrote " + ", ".join(written)
+
+
+def _apply_limit(table, name, role, measurement, png_path):
+    if table is None or len(table) == 0:
+        return
+    match = table["tns_name"].astype(str) == str(name)
+    if role == "host":
+        # Host rows share tns_name with the transient. There is one host row.
+        pass
+    if not match.any():
+        return
+    index = table.index[match][0]
+    table.at[index, "cutout_png"] = str(png_path)
+    table.at[index, "cutout_flux"] = measurement["cutout_flux"]
+    if not bool(table.at[index, "matched"]):
+        table.at[index, "limit_value"] = measurement["limit_value"]
+        table.at[index, "limit_unit"] = measurement["limit_unit"]
+        extra = measurement.get("note") or ""
+        if extra:
+            previous = str(table.at[index, "note"] or "")
+            table.at[index, "note"] = (previous + "; " + extra).strip("; ")
+
+
+def select_cutout_targets(candidates, names=None, max_objects=1) -> pd.DataFrame:
+    """Sources to cut out. Default: the first candidate that has a SCAT host."""
+    if candidates is None or len(candidates) == 0:
+        return candidates
+    if names:
+        wanted = [str(name) for name in names]
+        chosen = candidates.loc[candidates["tns_name"].astype(str).isin(wanted)]
+        return chosen.head(max_objects).reset_index(drop=True)
+    hosts = candidates.loc[np.isfinite(candidates["host_ra"]) & np.isfinite(candidates["host_dec"])]
+    if len(hosts) == 0:
+        return candidates.head(max_objects).reset_index(drop=True)
+    return hosts.head(max_objects).reset_index(drop=True)
+
+
+def verification_cutouts(
+    missions,
+    candidates,
+    transient_matches,
+    host_matches,
+    outdir,
+    names=None,
+    max_objects=1,
+    size_arcsec=DEFAULT_CUTOUT_ARCSEC,
+    save_asdf=False,
+):
+    """Lite cutouts for one transient and its SCAT host, from one coadd.
+
+    PNGs go to ``outdir/cutouts``. Full ASDF is written only when
+    ``save_asdf`` is true. Non-detections get an image-unit 5-sigma limit
+    and a blank AB mag. Catalog fluxes are not replaced.
+    """
+    outdir = Path(outdir)
+    targets = select_cutout_targets(candidates, names=names, max_objects=max_objects)
+    if targets is None or len(targets) == 0:
+        print("no cutout targets")
+        return transient_matches, host_matches
+
+    size_pix = max(int(round(size_arcsec / NOMINAL_PIXEL_SCALE_ARCSEC)), 8)
+    for record in targets.itertuples(index=False):
+        fileset_rows = transient_matches.loc[
+            transient_matches["tns_name"].astype(str) == str(record.tns_name)
+        ]
+        if len(fileset_rows) == 0 or not str(fileset_rows.iloc[0]["fileset"]):
+            print(f"{record.tns_name}: no fileset, skipping cutout")
+            continue
+        fileset = str(fileset_rows.iloc[0]["fileset"])
+        try:
+            # Use the fileset already chosen for the catalog, not a second guess.
+            one_row = _query_criteria(
+                missions, fileSetName=fileset, select_cols=list(_SELECT_COLS)
+            )
+            if one_row is None or len(one_row) == 0:
+                print(f"{record.tns_name}: no dataset row for {fileset}")
+                continue
+            uri = _coadd_uri(missions, one_row)
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+
+            coordinates = [SkyCoord(record.ra, record.dec, unit=u.deg)]
+            roles = ["transient"]
+            if _has_host(record):
+                coordinates.append(SkyCoord(record.host_ra, record.host_dec, unit=u.deg))
+                roles.append("host")
+            coord_arg = coordinates if len(coordinates) > 1 else coordinates[0]
+            made = _open_cutout(uri, coord_arg, size_pix)
+            arrays = _cutout_arrays(made)
+            # A batch that drops an off-image coordinate would shift the labels.
+            # Cut those positions one at a time instead of guessing the order.
+            if len(arrays) != len(roles):
+                print(
+                    f"{record.tns_name}: cutout returned {len(arrays)} of "
+                    f"{len(roles)} positions; retrying one coordinate at a time"
+                )
+                arrays = []
+                for coord in coordinates:
+                    one = _open_cutout(uri, coord, size_pix)
+                    got = _cutout_arrays(one)
+                    arrays.append(got[0] if len(got) == 1 else None)
+            asdf_note = _write_asdf(made, outdir / "cutouts" / record.tns_name) if save_asdf else ""
+            for role, cut in zip(roles, arrays):
+                if cut is None:
+                    print(f"{record.tns_name} {role}: no cutout")
+                    continue
+                data = np.array(getattr(cut, "data", cut), dtype=float)
+                position = _cutout_position(cut, data.shape)
+                measurement = measure_aperture(data, position)
+                png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"
+                title = f"{record.tns_name} {role}"
+                _save_preview(png, data, position, title)
+                if role == "transient":
+                    _apply_limit(transient_matches, record.tns_name, role, measurement, png)
+                else:
+                    _apply_limit(host_matches, record.tns_name, role, measurement, png)
+                print(f"{record.tns_name} {role}: {png.name} limit={measurement['limit_value']}")
+            if asdf_note:
+                print(asdf_note)
+        except Exception as exc:
+            print(f"{record.tns_name} cutout failed: {type(exc).__name__}: {exc}")
+    return transient_matches, host_matches
+
+
+def main():
+    """Print the default 5-source candidate list. Does not query MAST."""
+    root = Path(__file__).resolve().parent
+    scat = load_scat(root / "scat_dr1" / "scat_dr1_v2.0.0_sources.csv")
+    visits = load_visits(root / "visit_lists")
+    candidates = candidate_sources(scat, visits)
+    columns = ["tns_name", "dataset", "visit_id", "sep_deg", "filters", "host_name"]
+    print(candidates[columns].to_string(index=False))
+    print(
+        "Local footprint cut only. On the Nexus, open crossmatch.ipynb "
+        "and set DO_CATALOGS = True to query MAST."
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+products/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+
+# GitHub rejects files over 100 MB. This extract is ~118 MB and is not
+# read by the crossmatch (SCAT DR1 is the input catalog).
+tns/tns_public_objects.csv
+
+# Duplicate download of visits_A.csv.
+visit_lists/visits_A (1).csv
