@@ -995,6 +995,7 @@ def _plain_cutouts(uri, coordinates, size_pix):
 
     coords = list(coordinates) if isinstance(coordinates, (list, tuple)) else [coordinates]
     uri_s = str(uri)
+    _log(f"cutout: plain open {_uri_label(uri_s)} ncoord={len(coords)}")
     if uri_s.startswith("s3://"):
         import fsspec
 
@@ -1010,7 +1011,14 @@ def _plain_cutouts(uri, coordinates, size_pix):
         roman = af.tree.get("roman")
         if roman is None or "data" not in roman:
             raise RuntimeError("ASDF file has no roman.data array")
+        _log(
+            "cutout: roman.data "
+            f"type={type(roman['data']).__name__} "
+            f"shape={getattr(roman['data'], 'shape', None)} "
+            f"dtype={getattr(roman['data'], 'dtype', None)}"
+        )
         image = _bare_ndarray(roman["data"])
+        _log(f"cutout: unwrapped image type={type(image).__name__} shape={image.shape} dtype={image.dtype}")
         gwcs = roman.get("meta", {}).get("wcs")
         if gwcs is None:
             raise RuntimeError("ASDF file has no roman.meta.wcs")
@@ -1028,7 +1036,8 @@ def _plain_cutouts(uri, coordinates, size_pix):
                     float(xy[0].value if hasattr(xy[0], "value") else xy[0]),
                     float(xy[1].value if hasattr(xy[1], "value") else xy[1]),
                 )
-            if not np.isfinite(position).all():
+            _log(f"cutout: plain position {position}")
+            if not np.all(np.isfinite(position)):
                 raise RuntimeError("coordinate is outside this coadd")
             cuts.append(
                 Cutout2D(
@@ -1050,19 +1059,37 @@ def _plain_cutouts(uri, coordinates, size_pix):
             return _PlainCutouts(uri_s, _cuts(af))
 
 
+def _log(message):
+    """Progress line. Flushed so a hard crash still leaves the last step."""
+    print(message, flush=True)
+
+
+def _uri_label(uri):
+    text = str(uri).split("?", 1)[0]
+    if len(text) > 140:
+        return text[:50] + " ... " + text[-70:]
+    return text
+
+
 def _open_cutout(uri, coordinates, size_pix):
     from astrocut import ASDFCutout
 
+    ncoord = len(coordinates) if isinstance(coordinates, (list, tuple)) else 1
+    _log(f"cutout: ASDFCutout ncoord={ncoord} size_pix={size_pix}")
     try:
         try:
-            return ASDFCutout(uri, coordinates, size_pix, lite=True)
-        except TypeError:
-            return ASDFCutout(uri, coordinates, size_pix)
+            made = ASDFCutout(uri, coordinates, size_pix, lite=True)
+        except TypeError as exc:
+            _log(f"cutout: ASDFCutout lite=True rejected ({exc}); retrying without lite")
+            made = ASDFCutout(uri, coordinates, size_pix)
     except ValueError as exc:
         if "Datatype coercion" not in str(exc):
             raise
-        print("ASDFCutout dtype coercion; cutting the unwrapped science array")
+        _log(f"cutout: ASDFCutout ValueError: {exc}")
+        _log("cutout: falling back to an unwrapped science array")
         return _plain_cutouts(uri, coordinates, size_pix)
+    _log(f"cutout: ASDFCutout returned {type(made).__name__}")
+    return made
 
 
 def _cutout_arrays(made):
@@ -1080,6 +1107,11 @@ def _cutout_arrays(made):
             found.extend(per_coord.values())
         else:
             found.append(per_coord)
+    _log(
+        "cutout: cutouts_by_file "
+        f"nfile={len(by_file)} ncut={len(found)} "
+        f"types={[type(item).__name__ for item in found]}"
+    )
     if found:
         return found
     cached = getattr(made, "__dict__", {}).get("cutouts")
@@ -1195,6 +1227,8 @@ def verification_cutouts(
         return transient_matches, host_matches
 
     size_pix = max(int(round(size_arcsec / NOMINAL_PIXEL_SCALE_ARCSEC)), 8)
+    names = [str(name) for name in targets["tns_name"].tolist()]
+    _log(f"cutout: start targets={names} size_pix={size_pix} outdir={outdir}")
     for record in targets.itertuples(index=False):
         fileset_rows = transient_matches.loc[
             transient_matches["tns_name"].astype(str) == str(record.tns_name)
@@ -1203,15 +1237,20 @@ def verification_cutouts(
             print(f"{record.tns_name}: no fileset, skipping cutout")
             continue
         fileset = str(fileset_rows.iloc[0]["fileset"])
+        _log(f"cutout: {record.tns_name} fileset={fileset}")
         try:
             # Use the fileset already chosen for the catalog, not a second guess.
+            _log(f"cutout: {record.tns_name} query_criteria")
             one_row = _query_criteria(
                 missions, fileSetName=fileset, select_cols=list(_SELECT_COLS)
             )
             if one_row is None or len(one_row) == 0:
-                print(f"{record.tns_name}: no dataset row for {fileset}")
+                _log(f"cutout: {record.tns_name} no dataset row for {fileset}")
                 continue
+            _log(f"cutout: {record.tns_name} dataset rows={len(one_row)}")
+            _log(f"cutout: {record.tns_name} coadd product list")
             uri = _coadd_uri(missions, one_row)
+            _log(f"cutout: {record.tns_name} coadd={_uri_label(uri)}")
             from astropy.coordinates import SkyCoord
             import astropy.units as u
 
@@ -1226,9 +1265,9 @@ def verification_cutouts(
             # A batch that drops an off-image coordinate would shift the labels.
             # Cut those positions one at a time instead of guessing the order.
             if len(arrays) != len(roles):
-                print(
-                    f"{record.tns_name}: cutout returned {len(arrays)} of "
-                    f"{len(roles)} positions; retrying one coordinate at a time"
+                _log(
+                    f"cutout: {record.tns_name} got {len(arrays)} of {len(roles)}; "
+                    "retrying one coordinate at a time"
                 )
                 arrays = []
                 for coord in coordinates:
@@ -1238,29 +1277,41 @@ def verification_cutouts(
             asdf_note = _write_asdf(made, outdir / "cutouts" / record.tns_name) if save_asdf else ""
             for role, cut in zip(roles, arrays):
                 if cut is None:
-                    print(f"{record.tns_name} {role}: no cutout")
+                    _log(f"cutout: {record.tns_name} {role} missing")
                     continue
                 raw = getattr(cut, "data", None)
                 if raw is None:
                     raw = cut
+                _log(
+                    f"cutout: {record.tns_name} {role} "
+                    f"object={type(cut).__name__} data={type(raw).__name__} "
+                    f"shape={getattr(raw, 'shape', None)} dtype={getattr(raw, 'dtype', None)}"
+                )
                 data = _float_image(raw)
+                _log(f"cutout: {record.tns_name} {role} float image {data.shape} {data.dtype}")
                 position = _cutout_position(cut, data.shape)
+                _log(f"cutout: {record.tns_name} {role} aperture at {position}")
                 measurement = measure_aperture(data, position)
                 png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"
                 title = f"{record.tns_name} {role}"
+                _log(f"cutout: {record.tns_name} {role} write {png.name}")
                 _save_preview(png, data, position, title)
                 if role == "transient":
                     _apply_limit(transient_matches, record.tns_name, role, measurement, png)
                 else:
                     _apply_limit(host_matches, record.tns_name, role, measurement, png)
-                print(f"{record.tns_name} {role}: {png.name} limit={measurement['limit_value']}")
+                _log(
+                    f"cutout: {record.tns_name} {role} done "
+                    f"limit={measurement['limit_value']} note={measurement.get('note') or '-'}"
+                )
             if asdf_note:
-                print(asdf_note)
+                _log(asdf_note)
+            _log(f"cutout: {record.tns_name} finished")
         except Exception as exc:
             import traceback
 
-            print(f"{record.tns_name} cutout failed: {type(exc).__name__}: {exc}")
-            print(traceback.format_exc())
+            _log(f"cutout: {record.tns_name} failed {type(exc).__name__}: {exc}")
+            _log(traceback.format_exc())
     return transient_matches, host_matches
 
 
