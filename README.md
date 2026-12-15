@@ -30,6 +30,14 @@ candidates = candidate_sources(
 )
 ```
 
+Every imaging visit within 0.25 deg, all commissioning letters. This is 7 sources and 13 visit rows. The catalog cell then opens one skycell catalog per row:
+
+```python
+candidates = candidate_sources(
+    scat, visits, datasets=None, max_sep_deg=0.25, max_sources=None, nearest_only=False,
+)
+```
+
 Catalog match on the Nexus, after the candidate table is acceptable. This opens one skycell catalog at a time:
 
 ```python

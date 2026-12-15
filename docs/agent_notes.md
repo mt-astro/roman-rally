@@ -32,6 +32,10 @@ The host is the SCAT coordinate, matched with the same 1 arcsec radius. A miss m
 
 `tentative_host` is copied. Stellar rows with null host coordinates do not get a host row.
 
+## Full imaging list
+
+`candidate_sources(..., datasets=None, max_sources=None, nearest_only=False)` is 13 rows: 7 sources. `2018giv` and `2019hco` each have a second Dataset E visit near 0.23 deg. `2019wrm` is five Dataset C filters at one pointing and has no SCAT host. A visit past the WFI corner can survive the 0.25 deg prefilter and then fail `s_region`. Do not query every visit in a letter.
+
 ## Photometry and cutouts
 
 Catalog columns are either unbanded (`aper04_flux`) or banded (`aper04_f146_flux`). PSF-matched names containing `fNNNm` and `forced_` columns are skipped when a plain column exists. `phot_columns` records which names were used.

@@ -196,12 +196,15 @@ def candidate_sources(
     datasets=DEFAULT_DATASETS,
     max_sources=DEFAULT_MAX_SOURCES,
     exposure_type=IMAGING_EXPOSURE,
+    nearest_only=True,
 ) -> pd.DataFrame:
-    """Closest imaging visit for each SCAT source, then the nearest few.
+    """Imaging visits within ``max_sep_deg`` of each SCAT source.
 
     ``datasets`` is a letter or a sequence of letters (default ``E``).
-    ``max_sources`` trims the result after the separation cut. ``None``
-    keeps every source inside ``max_sep_deg``.
+    ``None`` keeps every letter. ``nearest_only`` keeps the single closest
+    visit; otherwise every imaging visit inside the radius is a row.
+    ``max_sources`` trims rows after the separation cut. ``None`` keeps
+    every row.
 
     Separations are computed in chunks. The SCAT table is about 10^3 rows;
     a full TNS list against every visit is much larger, and this should
@@ -225,9 +228,23 @@ def candidate_sources(
     visit_dec = imaging["wfi_cen_dec"].to_numpy(dtype=float)
     src_ra = usable["ra"].to_numpy(dtype=float)
     src_dec = usable["dec"].to_numpy(dtype=float)
-    nearest_sep = np.empty(len(usable), dtype=float)
-    nearest_index = np.empty(len(usable), dtype=int)
 
+    def _pair(source, visit, sep):
+        row = {column: source[column] if column in source.index else np.nan for column in _SCAT_COLUMNS}
+        row.update(
+            {
+                "dataset": visit["dataset"],
+                "visit_id": visit_id_str(visit["visit_id"]),
+                "filters": visit["filters"],
+                "start_utc": visit["start_utc"],
+                "sep_deg": float(sep),
+                "wfi_cen_ra": float(visit["wfi_cen_ra"]),
+                "wfi_cen_dec": float(visit["wfi_cen_dec"]),
+            }
+        )
+        return row
+
+    rows = []
     for start in range(0, len(usable), 500):
         stop = min(len(usable), start + 500)
         sep = separation_deg(
@@ -236,34 +253,24 @@ def candidate_sources(
             visit_ra[None, :],
             visit_dec[None, :],
         )
-        index = np.argmin(sep, axis=1)
-        nearest_index[start:stop] = index
-        nearest_sep[start:stop] = sep[np.arange(stop - start), index]
-
-    keep = nearest_sep <= max_sep_deg
-    rows = []
-    for i in np.flatnonzero(keep):
-        source = usable.iloc[int(i)]
-        visit = imaging.iloc[int(nearest_index[i])]
-        row = {column: source[column] if column in source.index else np.nan for column in _SCAT_COLUMNS}
-        row.update(
-            {
-                "dataset": visit["dataset"],
-                "visit_id": visit_id_str(visit["visit_id"]),
-                "filters": visit["filters"],
-                "start_utc": visit["start_utc"],
-                "sep_deg": float(nearest_sep[i]),
-                "wfi_cen_ra": float(visit["wfi_cen_ra"]),
-                "wfi_cen_dec": float(visit["wfi_cen_dec"]),
-            }
-        )
-        rows.append(row)
+        if nearest_only:
+            index = np.argmin(sep, axis=1)
+            for local, visit_i in enumerate(index):
+                if sep[local, visit_i] > max_sep_deg:
+                    continue
+                rows.append(_pair(usable.iloc[start + local], imaging.iloc[int(visit_i)], sep[local, visit_i]))
+            continue
+        for local in range(stop - start):
+            hit = np.flatnonzero(sep[local] <= max_sep_deg)
+            source = usable.iloc[start + local]
+            for visit_i in hit:
+                rows.append(_pair(source, imaging.iloc[int(visit_i)], sep[local, visit_i]))
 
     if not rows:
         return _empty_frame(_CANDIDATE_COLUMNS)
 
     out = pd.DataFrame(rows)
-    out = out.sort_values(["sep_deg", "tns_name"], kind="mergesort").reset_index(drop=True)
+    out = out.sort_values(["sep_deg", "tns_name", "visit_id"], kind="mergesort").reset_index(drop=True)
     if max_sources is not None:
         out = out.iloc[: int(max_sources)].reset_index(drop=True)
     return out
