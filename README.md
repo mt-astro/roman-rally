@@ -6,7 +6,7 @@ The crossmatch is meant to run on the Roman Research Nexus. A checkout on anothe
 
 ## Install and quick start
 
-Clone the private repository and start in the repository root. On the Nexus, open `crossmatch.ipynb` with the Roman Research Nexus kernel. Those packages are already installed there. Do not pip-install the Roman stack locally.
+Clone the repository and start in the repository root. On the Nexus, open `crossmatch.ipynb` with the Roman Research Nexus kernel. Those packages are already installed there. Do not pip-install the Roman stack locally.
 
 ```bash
 git clone git@github.com:mt-astro/roman-rally.git
