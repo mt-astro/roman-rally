@@ -884,6 +884,40 @@ def read_match_tables(directory):
     )
 
 
+def _bare_ndarray(data):
+    """Numeric array without calling ``__array__(dtype=...)``.
+
+    ``np.array(table, dtype=float)`` and ``np.array(table, dtype=object)``
+    both raise ``ValueError: Datatype coercion is not allowed``. A real
+    ``ndarray`` can be cast afterwards. ASDF ``NDArrayType`` only accepts
+    ``__array__()`` with no arguments.
+    """
+    if np.ma.isMaskedArray(data):
+        return data
+    if type(data) is np.ndarray:
+        return data
+    # Subclasses and ASDF wrappers may reject __array__(dtype=...).
+    # Call with no dtype, then view the result as a base ndarray.
+    method = getattr(type(data), "__array__", None)
+    if method is not None and method is not getattr(np.ndarray, "__array__", None):
+        bare = data.__array__()
+        if isinstance(bare, np.ndarray) and bare is not data:
+            return _bare_ndarray(bare)
+    if isinstance(data, np.ndarray):
+        return np.ndarray.view(data, np.ndarray)
+    raise TypeError(f"no numeric image in {type(data).__name__}")
+
+
+def _float_image(data):
+    """Copy a cutout to float64. The input must already be cutout-sized."""
+    bare = _bare_ndarray(data)
+    if np.ma.isMaskedArray(bare):
+        bare = bare.filled(np.nan)
+    if getattr(bare.dtype, "kind", "") not in "fiu":
+        raise TypeError(f"cutout data dtype is {bare.dtype}, not a numeric image")
+    return np.array(bare, dtype=np.float64, copy=True)
+
+
 def measure_aperture(data, position, pixel_scale_arcsec=NOMINAL_PIXEL_SCALE_ARCSEC):
     """0.4 arcsec aperture sum and a 5-sigma limit on a cutout array.
 
@@ -893,9 +927,7 @@ def measure_aperture(data, position, pixel_scale_arcsec=NOMINAL_PIXEL_SCALE_ARCS
     """
     from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 
-    image = np.array(data, dtype=float, copy=True)
-    if np.ma.isMaskedArray(data):
-        image = np.where(np.ma.getmaskarray(data), np.nan, image)
+    image = _float_image(data)
     x, y = float(position[0]), float(position[1])
     radius = APERTURE_RADIUS_ARCSEC / pixel_scale_arcsec
     inner = ANNULUS_ARCSEC[0] / pixel_scale_arcsec
@@ -905,7 +937,7 @@ def measure_aperture(data, position, pixel_scale_arcsec=NOMINAL_PIXEL_SCALE_ARCS
         ann_mask = annulus.to_mask(method="center")
     except Exception:
         ann_mask = annulus.to_mask(method="exact")
-    sky_values = np.asarray(ann_mask.get_values(image), dtype=float)
+    sky_values = _float_image(ann_mask.get_values(image))
     sky_values = sky_values[np.isfinite(sky_values)]
     result = {
         "cutout_flux": np.nan,
@@ -935,40 +967,124 @@ def _cutout_position(cutout_2d, shape):
         return (shape[1] / 2.0, shape[0] / 2.0)
     if hasattr(position, "x") and hasattr(position, "y"):
         return (float(position.x), float(position.y))
-    position = np.asarray(position, dtype=float).reshape(-1)
     return (float(position[0]), float(position[1]))
+
+
+class _PlainCutouts:
+    """Cutout2D objects keyed like ``ASDFCutout.cutouts_by_file``."""
+
+    def __init__(self, uri, cuts):
+        self.cutouts_by_file = {str(uri): {str(index): cut for index, cut in enumerate(cuts)}}
+
+
+def _plain_cutouts(uri, coordinates, size_pix):
+    """Cut a coadd after unwrapping ASDF data to a plain ndarray.
+
+    ``ASDFCutout`` builds an astropy ``Table`` and casts the science array
+    with a dtype. On the Nexus stack that raises ``Datatype coercion is not
+    allowed``. ``__array__()`` with no dtype returns the memmap; ``Cutout2D``
+    then copies only the stamp.
+    """
+    import asdf
+    from astropy.nddata import Cutout2D
+
+    try:
+        from astrocut import get_center_pixel
+    except ImportError:
+        get_center_pixel = None
+
+    coords = list(coordinates) if isinstance(coordinates, (list, tuple)) else [coordinates]
+    uri_s = str(uri)
+    if uri_s.startswith("s3://"):
+        import fsspec
+
+        source = fsspec.open(uri_s, mode="rb", anon=True)
+    elif uri_s.startswith(("http://", "https://")):
+        import fsspec
+
+        source = fsspec.open(uri_s, mode="rb")
+    else:
+        source = None
+
+    def _cuts(af):
+        roman = af.tree.get("roman")
+        if roman is None or "data" not in roman:
+            raise RuntimeError("ASDF file has no roman.data array")
+        image = _bare_ndarray(roman["data"])
+        gwcs = roman.get("meta", {}).get("wcs")
+        if gwcs is None:
+            raise RuntimeError("ASDF file has no roman.meta.wcs")
+        if np.issubdtype(image.dtype, np.floating):
+            fill = np.array(np.nan, dtype=image.dtype).item()
+        else:
+            fill = 0
+        cuts = []
+        for coord in coords:
+            if get_center_pixel is not None:
+                position = get_center_pixel(gwcs, float(coord.ra.deg), float(coord.dec.deg))
+            else:
+                xy = gwcs.invert(float(coord.ra.deg), float(coord.dec.deg), with_bounding_box=False)
+                position = (
+                    float(xy[0].value if hasattr(xy[0], "value") else xy[0]),
+                    float(xy[1].value if hasattr(xy[1], "value") else xy[1]),
+                )
+            if not np.isfinite(position).all():
+                raise RuntimeError("coordinate is outside this coadd")
+            cuts.append(
+                Cutout2D(
+                    image,
+                    position=position,
+                    size=size_pix,
+                    mode="partial",
+                    fill_value=fill,
+                    copy=True,
+                )
+            )
+        return cuts
+
+    if source is None:
+        with asdf.open(uri_s) as af:
+            return _PlainCutouts(uri_s, _cuts(af))
+    with source as handle:
+        with asdf.open(handle) as af:
+            return _PlainCutouts(uri_s, _cuts(af))
 
 
 def _open_cutout(uri, coordinates, size_pix):
     from astrocut import ASDFCutout
 
     try:
-        return ASDFCutout(uri, coordinates, size_pix, lite=True)
-    except TypeError:
-        return ASDFCutout(uri, coordinates, size_pix)
+        try:
+            return ASDFCutout(uri, coordinates, size_pix, lite=True)
+        except TypeError:
+            return ASDFCutout(uri, coordinates, size_pix)
+    except ValueError as exc:
+        if "Datatype coercion" not in str(exc):
+            raise
+        print("ASDFCutout dtype coercion; cutting the unwrapped science array")
+        return _plain_cutouts(uri, coordinates, size_pix)
 
 
 def _cutout_arrays(made):
     """Science cutouts from an ``ASDFCutout``.
 
-    Current astrocut exposes ``cutouts`` as an astropy ``Table`` with a
-    ``cutout`` column of ``Cutout2D`` objects. Iterating the table yields
-    rows, and ``np.array(row, dtype=float)`` raises ``Datatype coercion is
-    not allowed``.
+    ``cutouts`` is a ``Table`` property. Building or iterating that table
+    calls ``np.array(..., dtype=...)`` and raises ``Datatype coercion is
+    not allowed``. The ``Cutout2D`` objects are already on
+    ``cutouts_by_file``.
     """
-    groups = getattr(made, "cutouts", None)
-    if groups is not None:
-        colnames = getattr(groups, "colnames", None)
-        if colnames is not None and "cutout" in colnames:
-            return list(groups["cutout"])
-        if isinstance(groups, dict) and "cutout" in groups:
-            return list(groups["cutout"])
     by_file = getattr(made, "cutouts_by_file", None) or {}
     found = []
     for per_coord in by_file.values():
-        found.extend(per_coord.values())
+        if isinstance(per_coord, dict):
+            found.extend(per_coord.values())
+        else:
+            found.append(per_coord)
     if found:
         return found
+    cached = getattr(made, "__dict__", {}).get("cutouts")
+    if isinstance(cached, dict) and "cutout" in cached:
+        return list(cached["cutout"])
     raise RuntimeError("ASDFCutout returned no cutout arrays")
 
 
@@ -984,7 +1100,7 @@ def _coadd_uri(missions, dataset_table):
 def _save_preview(path, data, position, title):
     import matplotlib.pyplot as plt
 
-    image = np.array(data, dtype=float, copy=False)
+    image = _float_image(data)
     fig, ax = plt.subplots(figsize=(4.2, 4.2))
     finite = image[np.isfinite(image)]
     vmin = vmax = None
@@ -1126,12 +1242,8 @@ def verification_cutouts(
                     continue
                 raw = getattr(cut, "data", None)
                 if raw is None:
-                    raise RuntimeError(
-                        f"cutout object {type(cut).__name__} has no data array"
-                    )
-                data = np.array(raw, copy=True)
-                if data.dtype.kind not in "fiu":
-                    data = data.astype(float)
+                    raw = cut
+                data = _float_image(raw)
                 position = _cutout_position(cut, data.shape)
                 measurement = measure_aperture(data, position)
                 png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"
@@ -1145,7 +1257,10 @@ def verification_cutouts(
             if asdf_note:
                 print(asdf_note)
         except Exception as exc:
+            import traceback
+
             print(f"{record.tns_name} cutout failed: {type(exc).__name__}: {exc}")
+            print(traceback.format_exc())
     return transient_matches, host_matches
 
 
