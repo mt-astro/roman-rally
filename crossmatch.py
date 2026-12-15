@@ -1129,26 +1129,69 @@ def _coadd_uri(missions, dataset_table):
     return next(iter(uri_map.values()))
 
 
-def _cutout_pixels(cut, ra, dec):
-    """``(x, y)`` on a ``Cutout2D``, or None when it has no FITS WCS.
+def _flat_pix(value):
+    if hasattr(value, "value") and not isinstance(value, np.ndarray):
+        value = value.value
+    return np.asarray(value, dtype=float).reshape(-1)
 
-    ``x`` is the column and ``y`` the row, matching ``imshow(..., origin='lower')``.
+
+def _wcs_pixels(wcs, ra, dec):
+    """Raw ``(x, y)`` from a cutout WCS. ``(None, None, reason)`` on failure.
+
+    ``x`` is the column and ``y`` the row. These may still be parent-image
+    pixels; :func:`_anchor_shift` moves them onto the stamp.
     """
-    wcs = getattr(cut, "wcs", None)
-    if wcs is None or not hasattr(wcs, "world_to_pixel"):
-        return None
-    from astropy.coordinates import SkyCoord
+    if wcs is None:
+        return None, None, "cutout has no .wcs"
+    ra = np.atleast_1d(np.asarray(ra, dtype=float))
+    dec = np.atleast_1d(np.asarray(dec, dtype=float))
+    errors = []
+    if hasattr(wcs, "world_to_pixel"):
+        from astropy.coordinates import SkyCoord
 
-    coord = SkyCoord(
-        np.atleast_1d(np.asarray(ra, dtype=float)),
-        np.atleast_1d(np.asarray(dec, dtype=float)),
-        unit="deg",
-    )
-    try:
-        x, y = wcs.world_to_pixel(coord)
-    except Exception:
+        try:
+            x, y = wcs.world_to_pixel(SkyCoord(ra, dec, unit="deg"))
+            return _flat_pix(x), _flat_pix(y), None
+        except Exception as exc:
+            errors.append(f"SkyCoord: {type(exc).__name__}: {exc}")
+        try:
+            x, y = wcs.world_to_pixel(ra, dec)
+            return _flat_pix(x), _flat_pix(y), None
+        except Exception as exc:
+            errors.append(f"arrays: {type(exc).__name__}: {exc}")
+    if hasattr(wcs, "invert"):
+        try:
+            xy = wcs.invert(ra, dec, with_bounding_box=False)
+            return _flat_pix(xy[0]), _flat_pix(xy[1]), None
+        except Exception as exc:
+            errors.append(f"invert: {type(exc).__name__}: {exc}")
+    if not errors:
+        errors.append(f"no world_to_pixel on {type(wcs).__name__}")
+    return None, None, "; ".join(errors)
+
+
+def _anchor_shift(cut, ra, dec, anchor_xy):
+    """Pixel offset that puts ``(ra, dec)`` on ``anchor_xy``.
+
+    ``Cutout2D.wcs`` is sometimes still in the parent-image frame. A constant
+    shift then brings catalog rows and the other SCAT position onto the stamp.
+    """
+    x, y, err = _wcs_pixels(getattr(cut, "wcs", None), [ra], [dec])
+    if err:
+        return None, err
+    shift = (float(anchor_xy[0]) - float(x[0]), float(anchor_xy[1]) - float(y[0]))
+    return shift, None
+
+
+def _cutout_pixels(cut, ra, dec, shift=None):
+    """Stamp ``(x, y)``, or None when the WCS cannot be evaluated."""
+    x, y, err = _wcs_pixels(getattr(cut, "wcs", None), ra, dec)
+    if err:
         return None
-    return np.asarray(x, dtype=float).reshape(-1), np.asarray(y, dtype=float).reshape(-1)
+    if shift is not None:
+        x = x + shift[0]
+        y = y + shift[1]
+    return x, y
 
 
 def _inside_image(x, y, shape):
@@ -1203,12 +1246,12 @@ def _catalog_near(catalog, ra, dec, radius_arcsec, band=None):
     )
 
 
-def _overlay_catalog(cut, shape, nearby):
+def _overlay_catalog(cut, shape, nearby, shift=None):
     """Project nearby catalog rows onto the stamp. None means no WCS."""
     empty = pd.DataFrame(columns=["x", "y", "sep_arcsec", "extended"])
     if nearby is None or len(nearby) == 0:
         return empty
-    pixels = _cutout_pixels(cut, nearby["ra"].to_numpy(), nearby["dec"].to_numpy())
+    pixels = _cutout_pixels(cut, nearby["ra"].to_numpy(), nearby["dec"].to_numpy(), shift=shift)
     if pixels is None:
         return None
     x, y = pixels
@@ -1223,18 +1266,27 @@ def _overlay_catalog(cut, shape, nearby):
     )
 
 
-def _marker_if_inside(cut, shape, ra, dec, label):
+def _marker_if_inside(cut, shape, ra, dec, label, shift=None):
     """``(x, y, label)`` when the sky position falls on this stamp.
 
     Returns ``('no-wcs', None)`` or ``('off', (x, y))`` otherwise.
     """
-    pixels = _cutout_pixels(cut, ra, dec)
+    pixels = _cutout_pixels(cut, ra, dec, shift=shift)
     if pixels is None:
         return "no-wcs", None
     x, y = float(pixels[0][0]), float(pixels[1][0])
     if not bool(np.asarray(_inside_image(x, y, shape))):
         return "off", (x, y)
     return "on", (x, y, label)
+
+
+def _plot_circle(ax, x, y, radius, color, lw=2.2, ls="-"):
+    """Circle as a line, with a black halo so it shows on the gray image."""
+    theta = np.linspace(0.0, 2.0 * np.pi, 256)
+    xs = float(x) + float(radius) * np.cos(theta)
+    ys = float(y) + float(radius) * np.sin(theta)
+    ax.plot(xs, ys, color="k", lw=lw + 2.2, ls=ls, solid_capstyle="round", zorder=5)
+    ax.plot(xs, ys, color=color, lw=lw, ls=ls, solid_capstyle="round", zorder=6)
 
 
 def _save_preview(path, data, title, measured_xy, center_label, other=None, catalog=None):
@@ -1254,58 +1306,95 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     vmin = vmax = None
     if finite.size:
         vmin, vmax = np.nanpercentile(finite, [5, 99])
-    ax.imshow(image, origin="lower", cmap="gray_r", vmin=vmin, vmax=vmax)
+    ax.imshow(image, origin="lower", cmap="gray_r", vmin=vmin, vmax=vmax, zorder=0)
     scale = NOMINAL_PIXEL_SCALE_ARCSEC
     radius = APERTURE_RADIUS_ARCSEC / scale
     inner = ANNULUS_ARCSEC[0] / scale
     outer = ANNULUS_ARCSEC[1] / scale
     x, y = float(measured_xy[0]), float(measured_xy[1])
     handles = []
-
-    if catalog is not None and len(catalog) > 0:
-        cx = catalog["x"].to_numpy(dtype=float)
-        cy = catalog["y"].to_numpy(dtype=float)
-        close = catalog["sep_arcsec"].to_numpy(dtype=float) <= ANNULUS_ARCSEC[1]
-        extended = catalog["extended"].to_numpy().astype(bool)
-        far = ~close
-
-        def _marks(mask, style, color, size):
-            if not np.any(mask):
-                return
-            ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=0.8)
-
-        _marks(far & ~extended, "+", "c", 5)
-        _marks(far & extended, "s", "c", 4)
-        _marks(close & ~extended, "+", "m", 7)
-        _marks(close & extended, "s", "m", 6)
-        handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
-        handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
-        if np.any(close):
-            handles.append(Line2D([0], [0], marker="+", color="m", lw=0, label=f"within {ANNULUS_ARCSEC[1]:g}\""))
-
-    ax.add_patch(plt.Circle((x, y), outer, fill=False, color="C1", lw=0.7, ls="--"))
-    ax.add_patch(plt.Circle((x, y), inner, fill=False, color="C1", lw=0.7, ls="--"))
-    ax.add_patch(plt.Circle((x, y), radius, fill=False, color="C1", lw=1.1))
-    handles.append(Line2D([0], [0], color="C1", lw=1.1, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
+    # Rings first, and as lines rather than patches, so a later marker
+    # failure cannot leave an unmarked PNG.
+    _plot_circle(ax, x, y, outer, "C1", lw=2.0, ls="--")
+    _plot_circle(ax, x, y, inner, "C1", lw=2.0, ls="--")
+    _plot_circle(ax, x, y, radius, "C1", lw=2.2, ls="-")
+    ax.plot([x - radius, x + radius], [y, y], color="k", lw=3.0, zorder=5)
+    ax.plot([x - radius, x + radius], [y, y], color="C1", lw=1.4, zorder=6)
+    ax.plot([x, x], [y - radius, y + radius], color="k", lw=3.0, zorder=5)
+    ax.plot([x, x], [y - radius, y + radius], color="C1", lw=1.4, zorder=6)
+    handles.append(Line2D([0], [0], color="C1", lw=2.2, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
     handles.append(
         Line2D(
             [0],
             [0],
             color="C1",
-            lw=0.7,
+            lw=2.0,
             ls="--",
             label=f"sky {ANNULUS_ARCSEC[0]:g}–{ANNULUS_ARCSEC[1]:g}\"",
         )
     )
-    ax.plot(x, y, marker="o", color="C1", ms=3, mfc="none")
-    ax.annotate(center_label, (x, y), textcoords="offset points", xytext=(5, 5), color="C1", fontsize=8)
+    ax.annotate(
+        center_label,
+        (x, y),
+        textcoords="offset points",
+        xytext=(6, 6),
+        color="w",
+        fontsize=8,
+        zorder=7,
+        bbox={"boxstyle": "round,pad=0.15", "fc": "k", "ec": "C1", "alpha": 0.8},
+    )
 
-    if other is not None:
-        ox, oy, olabel = other
-        ax.add_patch(plt.Circle((ox, oy), radius, fill=False, color="C3", lw=0.9))
-        ax.plot(ox, oy, marker="*", color="C3", ms=7)
-        ax.annotate(olabel, (ox, oy), textcoords="offset points", xytext=(5, -8), color="C3", fontsize=8)
-        handles.append(Line2D([0], [0], marker="*", color="C3", lw=0, label=olabel))
+    try:
+        if catalog is not None and len(catalog) > 0:
+            cx = catalog["x"].to_numpy(dtype=float)
+            cy = catalog["y"].to_numpy(dtype=float)
+            close = catalog["sep_arcsec"].to_numpy(dtype=float) <= ANNULUS_ARCSEC[1]
+            extended = catalog["extended"].to_numpy().astype(bool)
+            far = ~close
+
+            def _marks(mask, style, color, size):
+                if not np.any(mask):
+                    return
+                ax.plot(
+                    cx[mask],
+                    cy[mask],
+                    style,
+                    color="k",
+                    ms=size + 2,
+                    mfc="none",
+                    mew=2.4,
+                    zorder=5,
+                )
+                ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=1.2, zorder=6)
+
+            _marks(far & ~extended, "+", "c", 7)
+            _marks(far & extended, "s", "c", 6)
+            _marks(close & ~extended, "+", "m", 8)
+            _marks(close & extended, "s", "m", 7)
+            handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
+            handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
+            if np.any(close):
+                handles.append(
+                    Line2D([0], [0], marker="+", color="m", lw=0, label=f"within {ANNULUS_ARCSEC[1]:g}\"")
+                )
+        if other is not None:
+            ox, oy, olabel = other
+            _plot_circle(ax, ox, oy, radius, "C3", lw=2.0, ls="-")
+            ax.plot(ox, oy, marker="*", color="k", ms=14, zorder=5)
+            ax.plot(ox, oy, marker="*", color="C3", ms=9, zorder=6)
+            ax.annotate(
+                olabel,
+                (ox, oy),
+                textcoords="offset points",
+                xytext=(6, -10),
+                color="w",
+                fontsize=8,
+                zorder=7,
+                bbox={"boxstyle": "round,pad=0.15", "fc": "k", "ec": "C3", "alpha": 0.8},
+            )
+            handles.append(Line2D([0], [0], marker="*", color="C3", lw=0, label=olabel))
+    except Exception as exc:
+        _log(f"cutout: marker draw failed: {type(exc).__name__}: {exc}")
 
     ax.set_xlim(-0.5, image.shape[1] - 0.5)
     ax.set_ylim(-0.5, image.shape[0] - 0.5)
@@ -1315,8 +1404,12 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     if handles:
         ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, fontsize=7, frameon=False)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=120, bbox_inches="tight")
+    fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
+    _log(
+        f"cutout: wrote {path.name} ({path.stat().st_size} bytes) "
+        f"aperture r={radius:.1f}px annulus {inner:.1f}-{outer:.1f}px at ({x:.1f}, {y:.1f})"
+    )
 
 
 def _write_asdf(made, stem_path):
@@ -1488,12 +1581,22 @@ def verification_cutouts(
                 center_ra = record.host_ra if role == "host" else record.ra
                 center_dec = record.host_dec if role == "host" else record.dec
                 center_label = "host" if role == "host" else "source"
+                shift, wcs_err = _anchor_shift(cut, center_ra, center_dec, position)
+                if wcs_err:
+                    _log(f"cutout: {record.tns_name} {role} WCS failed: {wcs_err}")
+                else:
+                    _log(
+                        f"cutout: {record.tns_name} {role} WCS type={type(getattr(cut, 'wcs', None)).__name__} "
+                        f"shift=({shift[0]:.2f}, {shift[1]:.2f}) px"
+                    )
                 other = None
                 if role == "host":
-                    state, marker = _marker_if_inside(cut, data.shape, record.ra, record.dec, "source")
+                    state, marker = _marker_if_inside(
+                        cut, data.shape, record.ra, record.dec, "source", shift=shift
+                    )
                 elif _has_host(record):
                     state, marker = _marker_if_inside(
-                        cut, data.shape, record.host_ra, record.host_dec, "host"
+                        cut, data.shape, record.host_ra, record.host_dec, "host", shift=shift
                     )
                 else:
                     state, marker = "none", None
@@ -1512,7 +1615,7 @@ def verification_cutouts(
                     nearby = _catalog_near(
                         catalog, center_ra, center_dec, size_arcsec / 2.0 + 1.0, band=band
                     )
-                    overlay = _overlay_catalog(cut, data.shape, nearby)
+                    overlay = _overlay_catalog(cut, data.shape, nearby, shift=shift)
                     if overlay is None:
                         _log(f"cutout: {record.tns_name} {role} no cutout WCS; catalog not drawn")
                         overlay = None
