@@ -949,12 +949,27 @@ def _open_cutout(uri, coordinates, size_pix):
 
 
 def _cutout_arrays(made):
+    """Science cutouts from an ``ASDFCutout``.
+
+    Current astrocut exposes ``cutouts`` as an astropy ``Table`` with a
+    ``cutout`` column of ``Cutout2D`` objects. Iterating the table yields
+    rows, and ``np.array(row, dtype=float)`` raises ``Datatype coercion is
+    not allowed``.
+    """
     groups = getattr(made, "cutouts", None)
-    if isinstance(groups, dict) and "cutout" in groups:
-        return list(groups["cutout"])
     if groups is not None:
-        return list(groups)
-    raise RuntimeError("ASDFCutout returned no cutouts")
+        colnames = getattr(groups, "colnames", None)
+        if colnames is not None and "cutout" in colnames:
+            return list(groups["cutout"])
+        if isinstance(groups, dict) and "cutout" in groups:
+            return list(groups["cutout"])
+    by_file = getattr(made, "cutouts_by_file", None) or {}
+    found = []
+    for per_coord in by_file.values():
+        found.extend(per_coord.values())
+    if found:
+        return found
+    raise RuntimeError("ASDFCutout returned no cutout arrays")
 
 
 def _coadd_uri(missions, dataset_table):
@@ -1109,7 +1124,14 @@ def verification_cutouts(
                 if cut is None:
                     print(f"{record.tns_name} {role}: no cutout")
                     continue
-                data = np.array(getattr(cut, "data", cut), dtype=float)
+                raw = getattr(cut, "data", None)
+                if raw is None:
+                    raise RuntimeError(
+                        f"cutout object {type(cut).__name__} has no data array"
+                    )
+                data = np.array(raw, copy=True)
+                if data.dtype.kind not in "fiu":
+                    data = data.astype(float)
                 position = _cutout_position(cut, data.shape)
                 measurement = measure_aperture(data, position)
                 png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"

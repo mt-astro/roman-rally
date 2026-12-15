@@ -36,6 +36,8 @@ The host is the SCAT coordinate, matched with the same 1 arcsec radius. A miss m
 
 Catalog columns are either unbanded (`aper04_flux`) or banded (`aper04_f146_flux`). PSF-matched names containing `fNNNm` and `forced_` columns are skipped when a plain column exists. `phot_columns` records which names were used.
 
+``ASDFCutout.cutouts`` is an astropy ``Table`` with a ``cutout`` column of ``Cutout2D`` objects, not a dict. Iterating the table and calling ``np.array(row, dtype=float)`` raises ``ValueError: Datatype coercion is not allowed``. Read ``cutouts["cutout"]``.
+
 Lite cutouts do not include a photometric conversion. Limits are 5 * robust rms * sqrt(aperture area) in image units, with a 0.4 arcsec aperture and a 2.4–2.8 arcsec sky annulus. The pixel scale used to place that aperture is the nominal 0.11 arcsec/pixel. AB mag is left blank. Do not load the full coadd with `roman_datamodels` and do not run a full-image `Background2D` for this test.
 
 `DO_CUTOUTS` defaults false. The default target is the first candidate with a SCAT host, not `2018giv`.
