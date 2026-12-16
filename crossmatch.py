@@ -1438,39 +1438,54 @@ def _write_asdf(made, stem_path):
     return "wrote " + ", ".join(written)
 
 
-def _apply_limit(table, name, role, measurement, png_path):
+def _match_source_rows(table, name, visit_id=None):
+    """Rows for one SCAT name. ``visit_id`` keeps a second visit from using the first fileset."""
+    if table is None or len(table) == 0:
+        return table
+    match = table["tns_name"].astype(str) == str(name)
+    if visit_id is not None and "visit_id" in getattr(table, "columns", []):
+        match = match & (table["visit_id"].astype(str) == str(visit_id))
+    return table.loc[match]
+
+
+def _apply_limit(table, name, role, measurement, png_path, visit_id=None):
     if table is None or len(table) == 0:
         return
-    match = table["tns_name"].astype(str) == str(name)
-    if role == "host":
-        # Host rows share tns_name with the transient. There is one host row.
-        pass
-    if not match.any():
+    matched_rows = _match_source_rows(table, name, visit_id=visit_id)
+    if len(matched_rows) == 0:
         return
-    index = table.index[match][0]
-    table.at[index, "cutout_png"] = str(png_path)
-    table.at[index, "cutout_flux"] = measurement["cutout_flux"]
-    if not bool(table.at[index, "matched"]):
-        table.at[index, "limit_value"] = measurement["limit_value"]
-        table.at[index, "limit_unit"] = measurement["limit_unit"]
-        extra = measurement.get("note") or ""
-        if extra:
-            previous = str(table.at[index, "note"] or "")
-            table.at[index, "note"] = (previous + "; " + extra).strip("; ")
+    for index in matched_rows.index:
+        table.at[index, "cutout_png"] = str(png_path)
+        table.at[index, "cutout_flux"] = measurement["cutout_flux"]
+        if not bool(table.at[index, "matched"]):
+            table.at[index, "limit_value"] = measurement["limit_value"]
+            table.at[index, "limit_unit"] = measurement["limit_unit"]
+            extra = measurement.get("note") or ""
+            if extra:
+                previous = str(table.at[index, "note"] or "")
+                table.at[index, "note"] = (previous + "; " + extra).strip("; ")
 
 
 def select_cutout_targets(candidates, names=None, max_objects=1) -> pd.DataFrame:
-    """Sources to cut out. Default: the first candidate that has a SCAT host."""
+    """Candidate rows to cut out.
+
+    ``max_objects=None`` keeps every row, including a second visit of the
+    same source. An integer keeps that many rows and prefers a row that
+    has a SCAT host. ``names`` limits the TNS names before that cap.
+    """
     if candidates is None or len(candidates) == 0:
         return candidates
+    chosen = candidates
     if names:
         wanted = [str(name) for name in names]
         chosen = candidates.loc[candidates["tns_name"].astype(str).isin(wanted)]
-        return chosen.head(max_objects).reset_index(drop=True)
-    hosts = candidates.loc[np.isfinite(candidates["host_ra"]) & np.isfinite(candidates["host_dec"])]
-    if len(hosts) == 0:
-        return candidates.head(max_objects).reset_index(drop=True)
-    return hosts.head(max_objects).reset_index(drop=True)
+    if max_objects is None:
+        return chosen.reset_index(drop=True)
+    if "host_ra" in chosen.columns and "host_dec" in chosen.columns:
+        hosts = chosen.loc[np.isfinite(chosen["host_ra"]) & np.isfinite(chosen["host_dec"])]
+        if len(hosts):
+            chosen = hosts
+    return chosen.head(max_objects).reset_index(drop=True)
 
 
 def verification_cutouts(
@@ -1484,11 +1499,13 @@ def verification_cutouts(
     size_arcsec=DEFAULT_CUTOUT_ARCSEC,
     save_asdf=False,
 ):
-    """Lite cutouts for one transient and its SCAT host, from one coadd.
+    """Lite cutouts for each selected candidate row, one coadd at a time.
 
-    PNGs go to ``outdir/cutouts``. Full ASDF is written only when
-    ``save_asdf`` is true. Non-detections get an image-unit 5-sigma limit
-    and a blank AB mag. Catalog fluxes are not replaced.
+    PNGs go to ``outdir/cutouts``. The file name includes the filter and
+    visit so a second visit does not overwrite the first. Full ASDF is
+    written only when ``save_asdf`` is true. Non-detections get an
+    image-unit 5-sigma limit and a blank AB mag. Catalog fluxes are not
+    replaced.
     """
     outdir = Path(outdir)
     targets = select_cutout_targets(candidates, names=names, max_objects=max_objects)
@@ -1497,14 +1514,15 @@ def verification_cutouts(
         return transient_matches, host_matches
 
     size_pix = max(int(round(size_arcsec / NOMINAL_PIXEL_SCALE_ARCSEC)), 8)
-    names = [str(name) for name in targets["tns_name"].tolist()]
-    _log(f"cutout: start targets={names} size_pix={size_pix} outdir={outdir}")
+    labels = [
+        f"{name}:{visit}"
+        for name, visit in zip(targets["tns_name"].astype(str), targets["visit_id"].astype(str))
+    ]
+    _log(f"cutout: start n={len(targets)} targets={labels} size_pix={size_pix} outdir={outdir}")
     for record in targets.itertuples(index=False):
-        fileset_rows = transient_matches.loc[
-            transient_matches["tns_name"].astype(str) == str(record.tns_name)
-        ]
+        fileset_rows = _match_source_rows(transient_matches, record.tns_name, visit_id=record.visit_id)
         if len(fileset_rows) == 0 or not str(fileset_rows.iloc[0]["fileset"]):
-            print(f"{record.tns_name}: no fileset, skipping cutout")
+            _log(f"cutout: {record.tns_name} {record.visit_id}: no fileset, skipping")
             continue
         fileset = str(fileset_rows.iloc[0]["fileset"])
         _log(f"cutout: {record.tns_name} fileset={fileset}")
@@ -1583,8 +1601,8 @@ def verification_cutouts(
                 position = _cutout_position(cut, data.shape)
                 _log(f"cutout: {record.tns_name} {role} aperture at {position}")
                 measurement = measure_aperture(data, position)
-                png = outdir / "cutouts" / f"{record.tns_name}_{role}.png"
-                band = filter_name(getattr(record, "filters", ""))
+                band = filter_name(getattr(record, "filters", "")) or "band"
+                png = outdir / "cutouts" / f"{record.tns_name}_{band}_{record.visit_id}_{role}.png"
                 center_ra = record.host_ra if role == "host" else record.ra
                 center_dec = record.host_dec if role == "host" else record.dec
                 center_label = "host" if role == "host" else "source"
@@ -1632,7 +1650,7 @@ def verification_cutouts(
                             f"cutout: {record.tns_name} {role} catalog on stamp="
                             f"{len(overlay)} within annulus={n_close}"
                         )
-                title = f"{record.tns_name} {role}"
+                title = f"{record.tns_name} {band} {role}"
                 _log(f"cutout: {record.tns_name} {role} write {png.name}")
                 _save_preview(
                     png,
@@ -1644,9 +1662,13 @@ def verification_cutouts(
                     catalog=overlay,
                 )
                 if role == "transient":
-                    _apply_limit(transient_matches, record.tns_name, role, measurement, png)
+                    _apply_limit(
+                        transient_matches, record.tns_name, role, measurement, png, visit_id=record.visit_id
+                    )
                 else:
-                    _apply_limit(host_matches, record.tns_name, role, measurement, png)
+                    _apply_limit(
+                        host_matches, record.tns_name, role, measurement, png, visit_id=record.visit_id
+                    )
                 _log(
                     f"cutout: {record.tns_name} {role} done "
                     f"limit={measurement['limit_value']} note={measurement.get('note') or '-'}"

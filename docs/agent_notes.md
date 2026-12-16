@@ -36,6 +36,8 @@ The host is the SCAT coordinate, matched with the same 1 arcsec radius. A miss m
 
 `candidate_sources(..., datasets=None, max_sources=None, nearest_only=False)` is 13 rows: 7 sources. `2018giv` and `2019hco` each have a second Dataset E visit near 0.23 deg. `2019wrm` is five Dataset C filters at one pointing and has no SCAT host. A visit past the WFI corner can survive the 0.25 deg prefilter and then fail `s_region`. Do not query every visit in a letter.
 
+`CUTOUT_MAX = None` cuts every candidate row. The fileset lookup includes `visit_id`, and the PNG is `{tns_name}_{filter}_{visit_id}_{role}.png`. `max_objects=1` still means the first row with a SCAT host.
+
 ## Photometry and cutouts
 
 Catalog columns are either unbanded (`aper04_flux`) or banded (`aper04_f146_flux`). PSF-matched names containing `fNNNm` and `forced_` columns are skipped when a plain column exists. `phot_columns` records which names were used.
