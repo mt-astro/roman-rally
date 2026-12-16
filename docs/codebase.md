@@ -2,23 +2,23 @@
 
 ## Pipeline
 
-- `crossmatch.py` — loaders, closest-visit cut, skycell selection, catalog match, aperture limit, and optional cutout previews. Roman imports are inside the MAST and cutout functions. `python crossmatch.py` prints the default five candidates and does not query MAST.
-- `crossmatch.ipynb` — manual driver. Config cell, then candidate, catalog, and cutout cells. `DO_CATALOGS` and `DO_CUTOUTS` default to false.
-- `products/` — created at runtime. `candidates.csv`, `transient_matches.csv`, `host_matches.csv`, and `cutouts/*.png`. Gitignored.
+- `crossmatch.py` — TNS and SCAT loaders, declination-window visit cut, visit-level skycell selection, one-catalog-at-a-time match, neighborhood cache, aperture limit, and cutouts that open one coadd per skycell. Roman imports are inside the MAST and cutout functions. `python crossmatch.py` prints the TNS prefilter counts and does not query MAST.
+- `crossmatch.ipynb` — manual driver. Config cell, then candidate, catalog, and cutout cells. `DO_CATALOGS` and `DO_CUTOUTS` default to false. Products go to `products/tns/`.
+- `products/` — created at runtime and gitignored. The TNS run writes `products/tns/candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, and `cutouts/*.png`. An earlier SCAT run may still have files in `products/` itself.
 
 ## Catalogs and visit lists
 
-- `scat_dr1/scat_dr1_v2.0.0_sources.csv` — SCAT DR1 v2.0.0 source table, one row per transient, with host columns. First line is a comment.
+- `tns/tns_list_trim.csv` — full public TNS object list with the columns the match uses (215,618 rows). This is the notebook input.
+- `tns/tns_public_objects.csv` — same objects, extra columns. Gitignored (over 100 MB). Not read.
+- `scat_dr1/scat_dr1_v2.0.0_sources.csv` — SCAT DR1 v2.0.0 source table, one row per transient, with host columns. First line is a comment. `load_scat` still reads it. The notebook does not.
 - `visit_lists/visits_A.csv` … `visits_R.csv` — commissioning visit lists (visit id, CAR, start time, filters, exposure type, WFI center, position angle).
 - `visit_lists/visits_A (1).csv` — duplicate of `visits_A.csv`. Gitignored and skipped by `load_visits`.
-- `tns/tns_list_trim.csv` — earlier trimmed TNS extract. Not read by the crossmatch.
-- `tns/tns_public_objects.csv` — full public TNS dump. Gitignored (over 100 MB). Not read by the crossmatch.
 
 ## Docs
 
 - `README.md` — what the repo does, Nexus quick start, example commands.
 - `docs/overview.md` — purpose, default test, stages, and how to widen the run.
-- `docs/agent_notes.md` — visit-id padding, query caps, memory, host match, and what not to run locally.
+- `docs/agent_notes.md` — visit-id padding, query caps, memory, the deferred host match, and what not to run locally.
 - `docs/codebase.md` — this file.
 
 ## Tutorials

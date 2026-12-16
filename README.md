@@ -1,8 +1,10 @@
 # roman-rally
 
-Positional crossmatch of SCAT DR1 transients, and the host galaxies already associated in that catalog, to Nancy Grace Roman Space Telescope commissioning imaging. The first test is five sources in the Kepler-field visits (Dataset E). It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when you turn cutouts on, writes a preview with the photometric aperture, sky annulus, and nearby catalog sources.
+Positional crossmatch of the full TNS object list to Nancy Grace Roman Space Telescope commissioning imaging. This pass matches the transient coordinate only. Host coordinates come later. It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when cutouts are turned on, writes a stamp with the photometric aperture, sky annulus, and nearby catalog sources.
 
 The crossmatch is meant to run on the Roman Research Nexus. A checkout on another machine can still build the candidate list. MAST, astrocut, and roman_datamodels are used only in the later notebook cells.
+
+The working catalog is `tns/tns_list_trim.csv` (215,618 objects, the same set as the gitignored public dump). SCAT DR1 still loads through `load_scat` if you want the old five-source host check.
 
 ## Install and quick start
 
@@ -14,40 +16,47 @@ cd roman-rally
 python crossmatch.py
 ```
 
-`python crossmatch.py` prints the five closest Dataset E candidates and does not query MAST. In the notebook, leave `DO_CATALOGS` and `DO_CUTOUTS` false, run the candidate cell, and inspect `products/candidates.csv`. Then set `DO_CATALOGS = True` and rerun the catalog cell. Set `DO_CUTOUTS = True` only after that table looks right.
+`python crossmatch.py` prints how many TNS objects sit within 0.45 deg of an imaging visit, and does not query MAST. In the notebook, leave `DO_CATALOGS` and `DO_CUTOUTS` false, run the candidate cell, and inspect the counts. Then set `DO_CATALOGS = True` and rerun the catalog cell. Set `DO_CUTOUTS = True` only after that table looks right.
 
 ## Examples
 
-Candidate list for Dataset E, still local:
+Candidate list for every commissioning letter, still local. The 0.45 deg radius is only a prefilter. `s_region` is the footprint test and runs on the Nexus before any catalog is opened:
 
 ```python
-from crossmatch import load_scat, load_visits, candidate_sources
+from crossmatch import load_tns, load_visits, candidate_sources, TNS_MAX_SEP_DEG
 
-scat = load_scat("scat_dr1/scat_dr1_v2.0.0_sources.csv")
+tns = load_tns("tns/tns_list_trim.csv")
 visits = load_visits("visit_lists")
 candidates = candidate_sources(
-    scat, visits, datasets=["E"], max_sep_deg=0.25, max_sources=5,
+    tns, visits, datasets=None, max_sep_deg=TNS_MAX_SEP_DEG,
+    max_sources=None, nearest_only=False,
 )
 ```
 
-Every imaging visit within 0.25 deg, all commissioning letters. This is 7 sources and 13 visit rows. The catalog cell then opens one skycell catalog per row:
+The old SCAT DR1 five-source check, still local and still the function default:
 
 ```python
-candidates = candidate_sources(
-    scat, visits, datasets=None, max_sep_deg=0.25, max_sources=None, nearest_only=False,
-)
+from crossmatch import load_scat, candidate_sources
+
+scat = load_scat("scat_dr1/scat_dr1_v2.0.0_sources.csv")
+candidates = candidate_sources(scat, visits, datasets=["E"], max_sep_deg=0.25, max_sources=5)
 ```
 
-Catalog match on the Nexus, after the candidate table is acceptable. This opens one skycell catalog at a time:
+Catalog match on the Nexus, after the candidate table is acceptable. One metadata query per visit, then one skycell catalog at a time. Visits already written to `products/tns/transient_matches.csv` are skipped unless `recompute` is true:
 
 ```python
 from astroquery.mast import MastMissions
 from crossmatch import crossmatch_candidates
 
 missions = MastMissions(mission="roman")
-transient_matches, host_matches = crossmatch_candidates(missions, candidates)
+transient_matches, host_matches = crossmatch_candidates(
+    missions,
+    candidates,
+    outdir="products/tns",
+    neighborhood_radius_arcsec=15 / 2 + 1,
+)
 ```
 
-Widen the test by editing the notebook config, not by looping every visit. `DATASETS = None` searches every commissioning letter. Raise `MAX_SOURCES` only after a five-source run has produced a catalog table. `MATCH_RADIUS_ARCSEC` is the match radius at both the transient and the SCAT host coordinate.
+`host_matches` is empty on this pass. Widen the test by editing the notebook config, not by looping every source. `DATASETS = ["E"]` is the smoke test. `MATCH_RADIUS_ARCSEC` is the match radius at the TNS coordinate.
 
-Outputs land in `products/` (gitignored): `candidates.csv`, `transient_matches.csv`, `host_matches.csv`, and `products/cutouts/*.png`.
+Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, and `cutouts/*.png`.

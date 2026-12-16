@@ -1,30 +1,33 @@
 # Overview
 
-SCAT DR1 lists 1331 transients with host coordinates already assigned (`host_name`, `host_ra`, `host_dec`, `host_sep_arcsec`, `tentative_host`). This repo asks which of those positions land in the curated Roman commissioning imaging, and whether the prompt L4 skycell catalog contains a source at the transient and at the host.
+The crossmatch asks which TNS coordinates land in the curated Roman commissioning imaging, and whether the prompt L4 skycell catalog contains a source there. Host association is a later pass. SCAT DR1 still loads, including the host columns already in that catalog, but the notebook does not use them.
 
-The driver is `crossmatch.ipynb`. The functions live in `crossmatch.py`. Run the notebook from the repository root on the Roman Research Nexus. The default config is a five-source test and does not contact MAST until `DO_CATALOGS` is set true.
+The driver is `crossmatch.ipynb`. The functions live in `crossmatch.py`. Run the notebook from the repository root on the Roman Research Nexus. `DO_CATALOGS` and `DO_CUTOUTS` default to false and do not contact MAST until you set them.
 
-## What the default test is
+The input is `tns/tns_list_trim.csv`: 215,618 objects, the same set as `tns/tns_public_objects.csv`. The public file stays gitignored because it is over GitHub's size limit.
 
-Dataset E is the Kepler-field F146 snapshot program. The five nearest SCAT sources to an imaging visit center are `2018giv`, `2021yjg`, `2021udu`, `2021zhh`, and `2019hco` (separations about 0.04–0.15 deg). `2018giv` and `2019hco` have no host in SCAT. Dataset H (NGC 1433 / SN 2026ahvu) has no SCAT DR1 source, and `2026ahvu` is not in the table.
+## What the local prefilter is
 
-Some Dataset E visits were taken before final focus. Treat the first catalog fluxes as a check that the files open, not as photometry for a paper.
+`python crossmatch.py` keeps every imaging visit whose center is within 0.45 deg of a TNS coordinate, in every commissioning letter. That radius covers a WFI corner. It is not the footprint. The current counts are 1,870 sources, 25,174 source–visit rows, and 3,918 imaging visits. `s_region` drops a visit that does not contain the source, and that test happens before a catalog or a coadd is opened.
+
+Some Dataset E visits were taken before final focus. Treat the first catalog fluxes from that field as a check that the files open, not as photometry for a paper.
 
 ## Stages
 
-1. **Candidates.** Imaging visits only (`WFI_IMAGE`). The notebook keeps every imaging visit within 0.25 deg of a SCAT source, in every commissioning letter. That is a prefilter, not the WFI footprint: `s_region` drops a visit that does not contain the source. `nearest_only=True` keeps the single closest visit. `python crossmatch.py` still prints the five closest Dataset E rows.
-2. **Catalogs.** One MAST query per selected visit, fileSetName wildcard `r{visit_id[:5]}_p_v{visit_id[5:]}_*`. Keep a dataset whose `s_region` contains the transient. Stream that `_cat.parquet`, keep ra/dec plus Kron, PSF, aper04, and `is_extended` columns, match within 1 arcsec, then drop the table before the next file.
-3. **Cutouts.** Optional. One coadd at a time for each candidate row, transient and SCAT host together. The PNG name includes the filter and visit id. It shows the 0.4 arcsec aperture, the sky annulus, Roman catalog sources on the stamp, and the other SCAT position when it is on that stamp. PNG only unless `SAVE_CUTOUT_ASDF` is set. A non-detection gets a 5-sigma aperture limit in image units. AB mag stays blank because lite cutouts have no zeropoint.
+1. **Candidates.** Imaging visits only (`WFI_IMAGE`). Sources are sorted by declination and each visit searches only the dec band that can fall inside the radius, so the full TNS-by-visit block is never allocated. `nearest_only=True` keeps the single closest visit. `python crossmatch.py` prints counts by letter and does not query MAST.
+2. **Catalogs.** One MAST query per selected visit, fileSetName wildcard `r{visit_id[:5]}_p_v{visit_id[5:]}_*`, with no per-source cone. Parse each `s_region` once. A source outside every polygon is a row with an empty fileset and no download. A visit with no parseable polygon is not fanned out across its dataset rows. Stream each occupied `_cat.parquet` once, keep ra/dec plus Kron, PSF, aper04, and `is_extended`, match every TNS coordinate in that skycell within 1 arcsec, write a small neighborhood table for later markers, then drop the catalog. Rows are appended to `transient_matches.csv` after each visit. A re-run skips visit ids already in that file unless `RECOMPUTE` is set.
+3. **Cutouts.** Optional, and off by default. Every in-footprint source is cut, match or not, so a non-detection gets a 5-sigma aperture limit in image units. One coadd is opened per skycell and one stamp is copied, measured, and closed before the next coordinate. PNG only. Markers come from the neighborhood cache, not a second catalog download. A PNG already on disk is skipped.
 
-Host rows are skipped when SCAT has no host coordinate. `tentative_host` is copied through and is not a new association.
+Host rows are not produced. `load_scat` and the host helpers remain for the later pass.
 
 ## Scaling
 
-The full imaging prefilter is 7 SCAT sources and 13 visit rows (Datasets C and E only). Each row is one catalog query and, when cutouts are on, one coadd. The previous catalog is dropped before the next file opens. Do not loop every visit in a letter, and do not open full `_cal` images. Set `DATASETS=["E"]`, `MAX_SOURCES=5`, `NEAREST_ONLY=True`, and `CUTOUT_MAX=1` to reproduce the five-source test. `products/` holds the CSV and PNG output.
+Do not query one catalog or one coadd per TNS row. The prefilter touches almost every imaging visit; the download count is the number of skycells that contain a source. Set `DATASETS=["E"]` and `CUTOUT_MAX` to a small integer for a smoke test. `products/tns/` holds the CSV, neighborhood, and PNG output. `products/` from the earlier SCAT run is left alone.
 
 ## Input files
 
-- `scat_dr1/scat_dr1_v2.0.0_sources.csv` — working catalog. The first line is a `#` comment.
-- `visit_lists/visits_A.csv` through `visits_R.csv` — commissioning visit lists from the Roman docs. `visit_id` must stay a 19-digit string.
-- `tutorials/` — Nexus tutorial notebooks used as the reference for MAST, parquet catalogs, aperture columns, and `ASDFCutout`. They are not imported.
-- `tns/` — earlier TNS extracts. The crossmatch does not read them. `tns_public_objects.csv` is gitignored because it is over GitHub's 100 MB file limit.
+- `tns/tns_list_trim.csv` — working catalog. Columns used: name, ra, declination, type, redshift, discoverydate, discoverymag, filter (renamed to `discovery_filter`).
+- `tns/tns_public_objects.csv` — same objects, more columns. Gitignored. Not read.
+- `scat_dr1/scat_dr1_v2.0.0_sources.csv` — optional. `load_scat` still reads it. The notebook does not.
+- `visit_lists/visits_A.csv` through `visits_R.csv` — commissioning visit lists. `visit_id` must stay a 19-digit string.
+- `tutorials/` — Nexus tutorial notebooks used as the reference for MAST, parquet catalogs, aperture columns, and cutouts. They are not imported.

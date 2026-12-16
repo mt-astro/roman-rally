@@ -4,8 +4,8 @@ __pycache__/
 .ipynb_checkpoints/
 .DS_Store
 
-# GitHub rejects files over 100 MB. This extract is ~118 MB and is not
-# read by the crossmatch (SCAT DR1 is the input catalog).
+# GitHub rejects files over 100 MB. Same objects as tns_list_trim.csv,
+# which is the crossmatch input. This dump only adds columns.
 tns/tns_public_objects.csv
 
 # Duplicate download of visits_A.csv.

@@ -12,9 +12,15 @@ Visit lists are zero-padded 19-digit strings (`0108701001001001001`). Reading th
 
 ## Query limits and memory
 
-MAST cone searches reject radii above 30 arcmin. The skycell query uses that maximum, then keeps rows whose `s_region` polygon contains the source. A missing polygon falls back to the cone-search row and says so in `note`.
+The TNS catalog pass does not cone-search once per source. `query_visit_datasets` asks for one visit's `fileSetName` wildcard, capped at `VISIT_QUERY_LIMIT` (500). A result that long is used, and every row for that visit notes that the visit may be truncated. If the service rejects `limit`, the query is retried once without it and the note says truncation was not checked.
 
-`get_product` materializes a full catalog. A tutorial detector catalog was about 1e5 rows. Subset to ra, dec, label, `is_extended*`, `kron*`, `psf*`, and `aper04*` immediately, and never concatenate catalogs. The function keeps at most the last catalog, for a repeated fileset.
+MAST cone searches still reject radii above 30 arcmin. `query_skycell_datasets` keeps that cone for a single coordinate. The notebook does not call it.
+
+`s_region` is parsed once per visit. A source outside every polygon gets an empty `fileset` and no download. If no polygon parses, the visit's products are skipped. Do not fall back to every dataset row in the visit.
+
+`get_product` materializes a full catalog. A tutorial detector catalog was about 1e5 rows. Subset to ra, dec, label, `is_extended*`, `kron*`, `psf*`, and `aper04*` immediately, and never concatenate catalogs. One skycell is in memory at a time, then deleted. While it is open, rows within the cutout radius of each target are written to `products/tns/neighborhoods/`. The cutout cell reads that file and does not call `get_product` again.
+
+`transient_matches.csv` is appended after each visit. A re-run skips those visit ids unless `RECOMPUTE` is true. Do not launch a second notebook against the same products directory.
 
 Do not call `get_product_list` on every L2 exposure of a visit. Dataset L has visits with tens of exposures times 18 detectors.
 
@@ -22,21 +28,21 @@ L3/L4 products may be absent for early commissioning visits. The row note record
 
 ## Footprints and hosts
 
-`search_around_sky` failed on astropy 5.1 (`concatenate() got an unexpected keyword argument 'dtype'`). Separations are a chunked numpy haversine.
+`search_around_sky` failed on astropy 5.1 (`concatenate() got an unexpected keyword argument 'dtype'`). Separations are a numpy haversine on a declination window, not a full cross product.
 
-The 0.25 deg cut is not the WFI field. Corners of a visit can lie outside it. `s_region` is the footprint test.
+The notebook prefilter is 0.45 deg because a WFI corner sits about 0.43 deg from the visit center. 0.25 deg misses those corners. `s_region` is still the footprint test.
 
-SCAT DR1 has no `2026ahvu` and no source within 0.5 deg of a Dataset H visit. Sources within 0.45 deg of an imaging center are mostly Dataset E, plus a few in D and C.
+SCAT DR1 has no `2026ahvu` and no source within 0.5 deg of a Dataset H visit. The SCAT rows inside 0.45 deg are mostly Dataset E, plus a few in D and C. The TNS prefilter is not: it touches nearly every imaging visit.
 
-The host is the SCAT coordinate, matched with the same 1 arcsec radius. A miss means no catalog row at that coordinate, not that the galaxy is absent from the image. Large galaxies can be shredded, so the nucleus can sit more than 1 arcsec from `host_ra/dec`. Raise `MATCH_RADIUS_ARCSEC` rather than inventing a new host from `is_extended`.
+The TNS notebook does not match hosts. `load_scat` still copies `host_ra` and `host_dec` when those columns exist, and `_has_host` returns false when they are missing instead of raising. A later host pass can use the same 1 arcsec radius. A miss means no catalog row at that coordinate, not that the galaxy is absent from the image. Large galaxies can be shredded, so the nucleus can sit more than 1 arcsec from `host_ra/dec`. Raise `MATCH_RADIUS_ARCSEC` rather than inventing a new host from `is_extended`.
 
-`tentative_host` is copied. Stellar rows with null host coordinates do not get a host row.
+`tentative_host` is copied for SCAT rows. Stellar rows with null host coordinates do not get a host row.
 
 ## Full imaging list
 
-`candidate_sources(..., datasets=None, max_sources=None, nearest_only=False)` is 13 rows: 7 sources. `2018giv` and `2019hco` each have a second Dataset E visit near 0.23 deg. `2019wrm` is five Dataset C filters at one pointing and has no SCAT host. A visit past the WFI corner can survive the 0.25 deg prefilter and then fail `s_region`. Do not query every visit in a letter.
+`python crossmatch.py` is the TNS prefilter at 0.45 deg: 25,174 rows, 1,870 sources, 3,918 of 3,976 imaging visits. The 0.25 deg SCAT cut is still 13 rows and 7 sources (`2018giv` and `2019hco` each have a second Dataset E visit near 0.23 deg; `2019wrm` is five Dataset C filters at one pointing). 0.45 deg is the corner-safe prefilter, not a license to download every visit. `s_region` decides which skycells are opened.
 
-`CUTOUT_MAX = None` cuts every candidate row. The fileset lookup includes `visit_id`, and the PNG is `{tns_name}_{filter}_{visit_id}_{role}.png`. `max_objects=1` still means the first row with a SCAT host.
+`CUTOUT_MAX = None` cuts every in-footprint row, grouped by fileset. The PNG is `{tns_name}_{filter}_{visit_id}_transient.png`. There is no host role. `select_cutout_targets` still prefers a SCAT host when called directly; the notebook uses the fileset filter instead, so an outside-footprint row does not consume the cap.
 
 ## Photometry and cutouts
 
@@ -44,14 +50,14 @@ Catalog columns are either unbanded (`aper04_flux`) or banded (`aper04_f146_flux
 
 ``ASDFCutout.cutouts`` is a ``Table`` property. Building that table, iterating its rows, or calling ``np.array(..., dtype=float)`` on a ``Table``/``Row`` raises ``ValueError: Datatype coercion is not allowed``. Read ``cutouts_by_file`` and cast only a real ndarray (``_bare_ndarray`` then ``_float_image``). The same error from inside ``ASDFCutout`` falls back to ``Cutout2D`` on ``roman.data.__array__()``, which copies the stamp only. The cutout path prints flushed ``cutout:`` lines, including the traceback. The last line is the step that was running when it stopped. Presigned URL query strings are not printed.
 
-Lite cutouts do not include a photometric conversion. Limits are 5 * robust rms * sqrt(aperture area) in image units, with a 0.4 arcsec aperture and a 2.4–2.8 arcsec sky annulus. The pixel scale used to place that aperture is the nominal 0.11 arcsec/pixel, and the PNG circles use that same scale so they match the summed pixels. Catalog markers and the other SCAT position use `Cutout2D.wcs`, then a constant shift that puts the stamp center on `position_cutout`. Without that shift a parent-image WCS places every marker off the chip. The rings are plotted as lines with a black halo, not `Circle` patches. The cutout notebook cell reloads `crossmatch` before calling it; a kernel that still holds the earlier import writes the old unmarked PNG. A position off the stamp is logged and not drawn. 2021yjg's SCAT host is 12.6 arcsec away, so a 15 arcsec stamp (half-width 7.5 arcsec) does not contain both; raise `CUTOUT_ARCSEC` above twice that separation to see both. AB mag is left blank. Do not load the full coadd with `roman_datamodels` and do not run a full-image `Background2D` for this test. The preview reloads that one skycell catalog and drops it after the PNG.
+Lite cutouts do not include a photometric conversion. Limits are 5 * robust rms * sqrt(aperture area) in image units, with a 0.4 arcsec aperture and a 2.4–2.8 arcsec sky annulus. The pixel scale used to place that aperture is the nominal 0.11 arcsec/pixel, and the PNG circles use that same scale so they match the summed pixels. Catalog markers use the parent gwcs, then a constant shift that puts the stamp center on `position_cutout`. Without that shift a parent-image WCS places every marker off the chip. This pass does not draw a host. The rings are plotted as lines with a black halo, not `Circle` patches. The cutout notebook cell reloads `crossmatch` before calling it; a kernel that still holds the earlier import writes the old unmarked PNG. A position off the stamp is logged and not drawn. 2021yjg's SCAT host is 12.6 arcsec away, so a 15 arcsec stamp (half-width 7.5 arcsec) does not contain both; a later host pass has to raise `CUTOUT_ARCSEC` above twice that separation, and recompute the neighborhood, to see both. AB mag is left blank. Do not load the full coadd with `roman_datamodels` and do not run a full-image `Background2D` for this test. The preview does not reload the skycell catalog. Markers come from the neighborhood CSV written during the match. One coadd stays open for every TNS coordinate in that skycell; each stamp is copied, drawn, and dropped before the next coordinate. `ASDFCutout` is not used for this loop because it materializes every coordinate in the call. A stamp whose PNG is already on disk is skipped, and `transient_matches.csv` is rewritten after each skycell.
 
-`DO_CUTOUTS` defaults false. The default target is the first candidate with a SCAT host, not `2018giv`.
+`DO_CUTOUTS` defaults false. `CUTOUT_ARCSEC` is 15, which covers the 2.8 arcsec sky annulus. The neighborhood radius stored at match time is `CUTOUT_ARCSEC / 2 + 1`. Growing the stamp after the catalog cell leaves markers missing until that visit is recomputed.
 
 ## Repository
 
-`tns/tns_public_objects.csv` is about 118 MB and must stay gitignored. `visit_lists/visits_A (1).csv` is an identical copy of `visits_A.csv`.
+`tns/tns_list_trim.csv` is the crossmatch input. `tns/tns_public_objects.csv` is the same 215,618 objects with more columns, about 118 MB, and must stay gitignored. `visit_lists/visits_A (1).csv` is an identical copy of `visits_A.csv`.
 
-`products/` is gitignored. `visit_id` has to be written and read as text or the leading zero disappears again.
+`products/` is gitignored. The TNS notebook writes under `products/tns/` so an older SCAT run in `products/` is not overwritten. `visit_id` has to be written and read as text or the leading zero disappears again.
 
 At planning time `gh` was logged in as `mt-astro` with an invalid keyring token (`gh auth refresh -h github.com`).
