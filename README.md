@@ -1,6 +1,6 @@
 # roman-rally
 
-Positional crossmatch of the full TNS object list to Nancy Grace Roman Space Telescope commissioning imaging. This pass matches the transient coordinate only. Host coordinates come later. It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when cutouts are turned on, writes a stamp with ticks just below and to the right of the source, plus a FITS image of the same array.
+Positional crossmatch of the full TNS object list to Nancy Grace Roman Space Telescope commissioning imaging. This pass matches the transient coordinate only. Host coordinates come later. It checks whether each position falls on a prompt skycell, whether the L4 catalog has a source there, and, when cutouts are turned on, writes a stamp with ticks just below and to the right of the source, plus a FITS image resampled north-up and east-left with a TAN WCS.
 
 The crossmatch is meant to run on the Roman Research Nexus. A checkout on another machine can still build the candidate list. MAST, astrocut, and roman_datamodels are used only in the later notebook cells.
 

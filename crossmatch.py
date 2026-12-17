@@ -1639,10 +1639,17 @@ class _CoaddCutter:
             fill_value=self._fill,
             copy=True,
         )
+        # Parent-image pixel of stamp pixel (0, 0). Negative when the
+        # stamp hangs off the coadd and the border is fill.
+        origin = (
+            float(cut._origin_original_true[0]),
+            float(cut._origin_original_true[1]),
+        )
         return SimpleNamespace(
             data=cut.data,
             wcs=self.gwcs,
             position_cutout=getattr(cut, "position_cutout", None),
+            origin_xy=origin,
         )
 
     def close(self):
@@ -2031,30 +2038,154 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None):
     )
 
 
-def _write_cutout_fits(path, data, position, name, ra, dec, band, visit_id):
-    """Write the science stamp. Returns an error string, or '' on success.
+def _sky_pair(value):
+    """``(ra, dec)`` in degrees from a gwcs world return."""
+    if hasattr(value, "ra") and hasattr(value, "dec"):
+        ra = value.ra.deg if hasattr(value.ra, "deg") else value.ra
+        dec = value.dec.deg if hasattr(value.dec, "deg") else value.dec
+        return float(np.asarray(ra, dtype=float).reshape(-1)[0]), float(np.asarray(dec, dtype=float).reshape(-1)[0])
+    ra = value[0].value if hasattr(value[0], "value") else value[0]
+    dec = value[1].value if hasattr(value[1], "value") else value[1]
+    return float(np.asarray(ra, dtype=float).reshape(-1)[0]), float(np.asarray(dec, dtype=float).reshape(-1)[0])
 
-    The parent gwcs is not a FITS WCS for this stamp, so the header records
-    the TNS coordinate and the source pixel and does not claim a WCS.
+
+def _sky_at(gwcs, x, y):
+    """Sky position of one parent-image pixel. ``(None, None)`` on failure."""
+    if hasattr(gwcs, "pixel_to_world"):
+        try:
+            return _sky_pair(gwcs.pixel_to_world(x, y))
+        except Exception:
+            pass
+    try:
+        return _sky_pair(gwcs(x, y))
+    except Exception:
+        return None, None
+
+
+def _parent_pixels(gwcs, ra, dec):
+    """Parent-image ``(x, y)`` for sky coordinates, shaped like ``ra``."""
+    shape = np.shape(ra)
+    ra = np.asarray(ra, dtype=float).ravel()
+    dec = np.asarray(dec, dtype=float).ravel()
+    if hasattr(gwcs, "invert"):
+        try:
+            xy = gwcs.invert(ra, dec, with_bounding_box=False)
+            return _flat_pix(xy[0]).reshape(shape), _flat_pix(xy[1]).reshape(shape)
+        except Exception:
+            pass
+    if hasattr(gwcs, "world_to_pixel"):
+        from astropy.coordinates import SkyCoord
+
+        x, y = gwcs.world_to_pixel(SkyCoord(ra, dec, unit="deg"))
+        return _flat_pix(x).reshape(shape), _flat_pix(y).reshape(shape)
+    raise RuntimeError(f"{type(gwcs).__name__} has no invert or world_to_pixel")
+
+
+def _local_pixel_scale_arcsec(gwcs, parent_x, parent_y):
+    """On-sky arcsec per pixel at one parent pixel. Nominal scale on failure."""
+    from astropy.coordinates import SkyCoord
+
+    center = _sky_at(gwcs, parent_x, parent_y)
+    east = _sky_at(gwcs, parent_x + 1.0, parent_y)
+    north = _sky_at(gwcs, parent_x, parent_y + 1.0)
+    if None in center or None in east or None in north:
+        return NOMINAL_PIXEL_SCALE_ARCSEC
+    here = SkyCoord(*center, unit="deg")
+    step_x = here.separation(SkyCoord(*east, unit="deg")).arcsec
+    step_y = here.separation(SkyCoord(*north, unit="deg")).arcsec
+    scale = float(np.sqrt(step_x * step_y))
+    if not np.isfinite(scale) or scale <= 0:
+        return NOMINAL_PIXEL_SCALE_ARCSEC
+    return scale
+
+
+def _tan_wcs(x, y, ra, dec, scale_arcsec, shape):
+    """North-up, east-left TAN WCS. ``(x, y)`` is 0-based and holds ``(ra, dec)``."""
+    from astropy.wcs import WCS
+
+    scale_deg = float(scale_arcsec) / 3600.0
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.cunit = ["deg", "deg"]
+    wcs.wcs.crpix = [float(x) + 1.0, float(y) + 1.0]
+    wcs.wcs.crval = [float(ra), float(dec)]
+    # Tangent-plane degrees per pixel. The projection supplies cos(dec).
+    wcs.wcs.cdelt = [-scale_deg, scale_deg]
+    wcs.wcs.pc = np.array([[1.0, 0.0], [0.0, 1.0]])
+    wcs.array_shape = shape
+    return wcs
+
+
+def _reproject_north_up(image, gwcs, origin_xy, source_xy, ra, dec):
+    """Resample ``image`` so north is up and east is left.
+
+    ``origin_xy`` is the parent-image pixel of stamp pixel (0, 0). The
+    returned WCS is the TAN grid the pixels were sampled onto. Sampling
+    is bilinear. Pixels that fall off the native stamp are NaN.
+    """
+    from scipy.ndimage import map_coordinates
+
+    image = _float_image(image)
+    ny, nx = image.shape
+    x0 = float(source_xy[0])
+    y0 = float(source_xy[1])
+    scale = _local_pixel_scale_arcsec(gwcs, origin_xy[0] + x0, origin_xy[1] + y0)
+    wcs = _tan_wcs(x0, y0, ra, dec, scale, image.shape)
+    yy, xx = np.indices(image.shape)
+    sky_ra, sky_dec = wcs.all_pix2world(xx, yy, 0)
+    parent_x, parent_y = _parent_pixels(gwcs, sky_ra, sky_dec)
+    stamp_x = parent_x - float(origin_xy[0])
+    stamp_y = parent_y - float(origin_xy[1])
+    sampled = map_coordinates(
+        image,
+        [stamp_y.ravel(), stamp_x.ravel()],
+        order=1,
+        mode="constant",
+        cval=np.nan,
+        prefilter=False,
+    ).reshape(image.shape)
+    off = (
+        ~np.isfinite(stamp_x)
+        | ~np.isfinite(stamp_y)
+        | (stamp_x < -0.5)
+        | (stamp_y < -0.5)
+        | (stamp_x > nx - 0.5)
+        | (stamp_y > ny - 0.5)
+    )
+    sampled[off] = np.nan
+    return sampled, wcs, scale
+
+
+def _write_cutout_fits(path, data, gwcs, origin_xy, position, name, ra, dec, band, visit_id):
+    """Write the stamp resampled north-up and east-left.
+
+    Returns an error string, or '' on success. The WCS is a TAN grid at
+    the local pixel scale, with the TNS coordinate on the source pixel.
+    The PNG stays in the native coadd orientation.
     """
     try:
         from astropy.io import fits
     except Exception as exc:
         return f"fits not written: {type(exc).__name__}: {exc}"
-    image = _float_image(data)
-    header = fits.Header()
+    if gwcs is None or origin_xy is None:
+        return "fits not written: cutout has no gwcs origin"
+    if not np.isfinite(ra) or not np.isfinite(dec):
+        return "fits not written: TNS coordinate is not finite"
+    try:
+        image, wcs, scale = _reproject_north_up(data, gwcs, origin_xy, position, float(ra), float(dec))
+        header = wcs.to_header()
+    except Exception as exc:
+        return f"fits not written: {type(exc).__name__}: {exc}"
     header["OBJECT"] = (str(name), "TNS name")
     header["FILTER"] = (str(band), "WFI filter")
     header["VISIT"] = (str(visit_id), "visit id")
-    if np.isfinite(ra):
-        header["RA_OBJ"] = (float(ra), "TNS RA deg")
-    if np.isfinite(dec):
-        header["DEC_OBJ"] = (float(dec), "TNS Dec deg")
+    header["RA_OBJ"] = (float(ra), "TNS RA deg")
+    header["DEC_OBJ"] = (float(dec), "TNS Dec deg")
     header["XSRC"] = (float(position[0]), "source column, 0-based")
     header["YSRC"] = (float(position[1]), "source row, 0-based")
-    header["PIXSCAL"] = (float(NOMINAL_PIXEL_SCALE_ARCSEC), "nominal arcsec/pix")
-    header.add_comment("No WCS. The parent gwcs is not this stamp.")
-    header.add_comment("Array row 0 is the bottom of the PNG.")
+    header["PIXSCAL"] = (float(scale), "arcsec/pixel, north up")
+    header.add_comment("Resampled north-up, east-left. TAN approximation.")
+    header.add_comment("PNG is the native coadd orientation.")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fits.PrimaryHDU(image, header=header).writeto(path, overwrite=True)
@@ -2552,6 +2683,8 @@ def _cut_stamp(cutter, record, transient_matches, outdir):
         fits_note = _write_cutout_fits(
             fits_path,
             data,
+            getattr(cut, "wcs", None),
+            getattr(cut, "origin_xy", None),
             position,
             record.tns_name,
             record.ra,
@@ -2597,8 +2730,9 @@ def verification_cutouts(
     match at or below that separation. ``None`` cuts every in-footprint
     source, match or not, so a non-detection gets an image-unit 5-sigma
     limit. Catalog fluxes are not replaced. PNG names stay
-    ``{tns_name}_{filter}_{visit_id}_transient.png``, with a FITS
-    sibling of the same science array and no WCS. Hosts are not cut,
+    ``{tns_name}_{filter}_{visit_id}_transient.png``. The FITS sibling
+    is that stamp resampled north-up and east-left, with a TAN WCS.
+    Hosts are not cut,
     and nearby catalog sources are not marked. A stamp whose PNG is
     already on disk is skipped, and the match table is rewritten after
     each skycell. The full visit table is what gets rewritten, not the
