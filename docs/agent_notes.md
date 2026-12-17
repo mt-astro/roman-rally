@@ -20,7 +20,7 @@ MAST cone searches still reject radii above 30 arcmin. `query_skycell_datasets` 
 
 `get_product` materializes a full catalog. A tutorial detector catalog was about 1e5 rows. Subset to ra, dec, label, `is_extended*`, `kron*`, `psf*`, and `aper04*` immediately, and never concatenate catalogs. One skycell is in memory at a time, then deleted. While it is open, rows within the cutout radius of each target are written to `products/tns/neighborhoods/`. The cutout cell reads that file and does not call `get_product` again.
 
-`transient_matches.csv` is appended after each visit. A re-run skips those visit ids unless `RECOMPUTE` is true. Do not launch a second notebook against the same products directory.
+`transient_matches.csv` is appended after each visit. A re-run skips those visit ids unless `RECOMPUTE` is true. Do not launch a second notebook against the same products directory. A missing newline glues the next TNS name onto the previous `note` (one such line is in the downloaded table, before `2022rhp`). `_load_match_table` splits that row and prints the name. It does not rewrite the file. `_append_match_rows` writes a newline first when the existing file does not end with one.
 
 Do not call `get_product_list` on every L2 exposure of a visit. Dataset L has visits with tens of exposures times 18 detectors.
 
@@ -42,7 +42,9 @@ The TNS notebook does not match hosts. `load_scat` still copies `host_ra` and `h
 
 `python crossmatch.py` is the TNS prefilter at 0.45 deg: 25,174 rows, 1,870 sources, 3,918 of 3,976 imaging visits. The 0.25 deg SCAT cut is still 13 rows and 7 sources (`2018giv` and `2019hco` each have a second Dataset E visit near 0.23 deg; `2019wrm` is five Dataset C filters at one pointing). 0.45 deg is the corner-safe prefilter, not a license to download every visit. `s_region` decides which skycells are opened.
 
-`CUTOUT_MAX = None` cuts every in-footprint row, grouped by fileset. The PNG is `{tns_name}_{filter}_{visit_id}_transient.png`. There is no host role. `select_cutout_targets` still prefers a SCAT host when called directly; the notebook uses the fileset filter instead, so an outside-footprint row does not consume the cap.
+The notebook object cell is one row per TNS name (`object_summary`). On the current match table that is 1,870 objects, 1,026 with a catalog match, and 517 whose closest match is within 0.25 arcsec. Those 517 are the cutout list. The 6,034 visits inside 0.25 arcsec stay in the visit table; `2022rhp` and `2021nwk` are about 2,500 of them and become two stamps.
+
+`CUTOUT_MATCH_ARCSEC = 0.25` keeps the closest matched visit per object. `CUTOUT_MAX` then keeps that many closest objects. `None` cuts every in-footprint row, grouped by fileset, including non-detections, and `CUTOUT_MAX` then keeps the first rows in candidate order. The PNG is `{tns_name}_{filter}_{visit_id}_transient.png`. There is no host role. `select_cutout_targets` still prefers a SCAT host when called directly; the notebook uses the fileset filter instead, so an outside-footprint row does not consume the cap. The cutout loop rewrites the full visit table after each skycell.
 
 ## Photometry and cutouts
 
@@ -52,7 +54,7 @@ Catalog columns are either unbanded (`aper04_flux`) or banded (`aper04_f146_flux
 
 Lite cutouts do not include a photometric conversion. Limits are 5 * robust rms * sqrt(aperture area) in image units, with a 0.4 arcsec aperture and a 2.4–2.8 arcsec sky annulus. The pixel scale used to place that aperture is the nominal 0.11 arcsec/pixel, and the PNG circles use that same scale so they match the summed pixels. Catalog markers use the parent gwcs, then a constant shift that puts the stamp center on `position_cutout`. Without that shift a parent-image WCS places every marker off the chip. This pass does not draw a host. The rings are plotted as lines with a black halo, not `Circle` patches. The cutout notebook cell reloads `crossmatch` before calling it; a kernel that still holds the earlier import writes the old unmarked PNG. A position off the stamp is logged and not drawn. 2021yjg's SCAT host is 12.6 arcsec away, so a 15 arcsec stamp (half-width 7.5 arcsec) does not contain both; a later host pass has to raise `CUTOUT_ARCSEC` above twice that separation, and recompute the neighborhood, to see both. AB mag is left blank. Do not load the full coadd with `roman_datamodels` and do not run a full-image `Background2D` for this test. The preview does not reload the skycell catalog. Markers come from the neighborhood CSV written during the match. One coadd stays open for every TNS coordinate in that skycell; each stamp is copied, drawn, and dropped before the next coordinate. `ASDFCutout` is not used for this loop because it materializes every coordinate in the call. A stamp whose PNG is already on disk is skipped, and `transient_matches.csv` is rewritten after each skycell.
 
-`DO_CUTOUTS` defaults false. `CUTOUT_ARCSEC` is 15, which covers the 2.8 arcsec sky annulus. The neighborhood radius stored at match time is `CUTOUT_ARCSEC / 2 + 1`. Growing the stamp after the catalog cell leaves markers missing until that visit is recomputed.
+`DO_CUTOUTS` defaults false. `CUTOUT_MATCH_ARCSEC` defaults to 0.25. `CUTOUT_ARCSEC` is 15, which covers the 2.8 arcsec sky annulus. The neighborhood radius stored at match time is `CUTOUT_ARCSEC / 2 + 1`. Growing the stamp after the catalog cell leaves markers missing until that visit is recomputed.
 
 ## Repository
 

@@ -16,7 +16,7 @@ cd roman-rally
 python crossmatch.py
 ```
 
-`python crossmatch.py` prints how many TNS objects sit within 0.45 deg of an imaging visit, and does not query MAST. In the notebook, leave `DO_CATALOGS` and `DO_CUTOUTS` false, run the candidate cell, and inspect the counts. Then set `DO_CATALOGS = True` and rerun the catalog cell. Set `DO_CUTOUTS = True` only after that table looks right.
+`python crossmatch.py` prints how many TNS objects sit within 0.45 deg of an imaging visit, and does not query MAST. In the notebook, leave `DO_CATALOGS` and `DO_CUTOUTS` false, run the candidate cell, and inspect the counts. Then set `DO_CATALOGS = True` and rerun the catalog cell. The object cell collapses that visit table to one row per TNS name and does not query MAST. Set `DO_CUTOUTS = True` only after that summary looks right. Each object then contributes one stamp: the closest catalog match within 0.25 arcsec.
 
 ## Examples
 

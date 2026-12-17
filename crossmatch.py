@@ -33,6 +33,9 @@ DEFAULT_MAX_SOURCES = 5
 DEFAULT_DATASETS = ("E",)
 DEFAULT_MATCH_RADIUS_ARCSEC = 1.0
 DEFAULT_CUTOUT_ARCSEC = 15.0
+# One stamp per object: the closest catalog match at or below this
+# separation. Pass None to cut every in-footprint row, including non-detections.
+DEFAULT_CUTOUT_MATCH_ARCSEC = 0.25
 
 # Nominal WFI scale. Used to place a 0.4 arcsec aperture on a cutout,
 # not to calibrate fluxes. Lite cutouts do not carry a zeropoint.
@@ -127,6 +130,39 @@ HOST_COLUMNS = (
     *_PHOT_COLUMNS,
     "note",
 )
+
+# One row per TNS name, built from the visit-level match table.
+_OBJECT_ID_COLUMNS = (
+    "ra",
+    "dec",
+    "type",
+    "redshift",
+    "discoverymag",
+    "discovery_filter",
+)
+_OBJECT_MATCH_COLUMNS = (
+    "visit_id",
+    "dataset",
+    "optical_element",
+    "kron_abmag",
+    "psf_flux",
+    "aper04_flux",
+    "is_extended",
+)
+_OBJECT_SUMMARY_COLUMNS = (
+    "tns_name",
+    *_OBJECT_ID_COLUMNS,
+    "n_rows",
+    "n_footprint",
+    "n_matched",
+    "best_sep_arcsec",
+    "n_within",
+    "cutout",
+    *_OBJECT_MATCH_COLUMNS,
+)
+
+# A missing newline glues the previous note onto the next TNS name.
+_GLUED_TNS_NAME = re.compile(r"^(?P<note>.*?)(?P<name>(?:AT|SN)?20\d{2}[A-Za-z0-9]+)$")
 
 
 def load_scat(path) -> pd.DataFrame:
@@ -1028,11 +1064,63 @@ def _match_csv(outdir) -> Path:
     return Path(outdir) / "transient_matches.csv"
 
 
+def _repair_glued_match_csv(path):
+    """Split a row whose note was concatenated with the next TNS name.
+
+    A missing newline makes one record of length ``2 * n_columns - 1``.
+    Returns CSV text when that row splits, otherwise None. Does not write
+    the file.
+    """
+    import csv
+    import io
+
+    target = Path(path)
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    repaired = False
+    with target.open(newline="") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = next(reader)
+        except StopIteration:
+            return None
+        writer.writerow(header)
+        ncols = len(header)
+        for line_no, row in enumerate(reader, start=2):
+            if len(row) == 2 * ncols - 1:
+                found = _GLUED_TNS_NAME.match(row[ncols - 1])
+                rest = row[ncols:]
+                if found is not None and len(rest) == ncols - 1:
+                    name = found.group("name")
+                    writer.writerow(row[: ncols - 1] + [found.group("note")])
+                    writer.writerow([name] + rest)
+                    print(
+                        f"transient_matches: split glued row before {name} (line {line_no})",
+                        flush=True,
+                    )
+                    repaired = True
+                    continue
+            if len(row) != ncols:
+                return None
+            writer.writerow(row)
+    if not repaired:
+        return None
+    return out.getvalue()
+
+
 def _load_match_table(path) -> pd.DataFrame:
     path = Path(path)
     if not path.exists() or path.stat().st_size == 0:
         return _empty_frame(TRANSIENT_COLUMNS)
-    frame = pd.read_csv(path, dtype=_MATCH_DTYPES)
+    try:
+        frame = pd.read_csv(path, dtype=_MATCH_DTYPES)
+    except pd.errors.ParserError as exc:
+        import io
+
+        repaired = _repair_glued_match_csv(path)
+        if repaired is None:
+            raise exc
+        frame = pd.read_csv(io.StringIO(repaired), dtype=_MATCH_DTYPES)
     if "visit_id" in frame.columns:
         frame["visit_id"] = frame["visit_id"].map(visit_id_str)
     if "tns_name" in frame.columns:
@@ -1050,6 +1138,17 @@ def _rows_frame(rows) -> pd.DataFrame:
     return frame
 
 
+def _ensure_trailing_newline(path) -> None:
+    """Append a newline when a previous write stopped mid-line."""
+    path = Path(path)
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("ab+") as handle:
+        handle.seek(-1, 2)
+        if handle.read(1) != b"\n":
+            handle.write(b"\n")
+
+
 def _append_match_rows(path, rows):
     if not rows:
         return
@@ -1057,6 +1156,8 @@ def _append_match_rows(path, rows):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     header = not path.exists() or path.stat().st_size == 0
+    if not header:
+        _ensure_trailing_newline(path)
     frame.to_csv(path, mode="a", header=header, index=False)
 
 
@@ -1940,8 +2041,8 @@ def select_cutout_targets(candidates, names=None, max_objects=1) -> pd.DataFrame
 
     ``max_objects=None`` keeps every row. An integer keeps that many rows
     and prefers a row that has a SCAT host. The TNS cutout path does not
-    use this helper: it keeps match rows that already have a fileset, so
-    an outside-footprint row does not consume the cap.
+    use this helper. It keeps in-footprint rows, or, when a separation is
+    set, the closest match per object.
     """
     if candidates is None or len(candidates) == 0:
         return candidates
@@ -1963,11 +2064,90 @@ def _nonempty_fileset(series) -> pd.Series:
     return ~text.str.lower().isin(["", "nan", "none"])
 
 
-def _fileset_targets(candidates, transient_matches, names=None, max_objects=None) -> pd.DataFrame:
-    """In-footprint match rows, in candidate order, optionally capped.
+def object_summary(transient_matches, max_sep_arcsec=DEFAULT_CUTOUT_MATCH_ARCSEC) -> pd.DataFrame:
+    """One row per TNS object.
+
+    ``best_sep_arcsec`` is the closest catalog match. ``cutout`` is true
+    when a matched row has a fileset and a separation at or below
+    ``max_sep_arcsec``. The visit and photometry columns are that closest
+    row. ``max_sep_arcsec is None`` marks every in-footprint object, and
+    the visit columns are then the closest match, or any in-footprint row
+    when the object was not matched. Unmatched objects outside the
+    footprint stay in the frame with a null separation and ``cutout`` false.
+    """
+    if (
+        transient_matches is None
+        or len(transient_matches) == 0
+        or "tns_name" not in getattr(transient_matches, "columns", [])
+    ):
+        return _empty_frame(_OBJECT_SUMMARY_COLUMNS)
+
+    frame = transient_matches.copy().reset_index(drop=True)
+    frame["tns_name"] = frame["tns_name"].astype(str)
+    if "matched" in frame.columns:
+        frame["matched"] = _as_bool(frame["matched"])
+    else:
+        frame["matched"] = False
+    if "match_sep_arcsec" in frame.columns:
+        frame["match_sep_arcsec"] = pd.to_numeric(frame["match_sep_arcsec"], errors="coerce")
+    else:
+        frame["match_sep_arcsec"] = np.nan
+    if "fileset" in frame.columns:
+        has_fileset = _nonempty_fileset(frame["fileset"])
+    else:
+        has_fileset = pd.Series(False, index=frame.index)
+    if max_sep_arcsec is None:
+        eligible = has_fileset
+    else:
+        eligible = (
+            frame["matched"]
+            & has_fileset
+            & frame["match_sep_arcsec"].notna()
+            & (frame["match_sep_arcsec"] <= max_sep_arcsec)
+        )
+
+    grouped = frame.groupby("tns_name", sort=False)
+    id_cols = [column for column in _OBJECT_ID_COLUMNS if column in frame.columns]
+    if id_cols:
+        summary = grouped[id_cols].first()
+    else:
+        summary = pd.DataFrame(index=grouped.size().index)
+    summary["n_rows"] = grouped.size()
+    summary["n_footprint"] = has_fileset.groupby(frame["tns_name"], sort=False).sum().astype(int)
+    summary["n_matched"] = frame["matched"].groupby(frame["tns_name"], sort=False).sum().astype(int)
+    matched_sep = frame["match_sep_arcsec"].where(frame["matched"])
+    summary["best_sep_arcsec"] = matched_sep.groupby(frame["tns_name"], sort=False).min()
+    summary["n_within"] = eligible.groupby(frame["tns_name"], sort=False).sum().astype(int)
+    summary["cutout"] = summary["n_within"] > 0
+
+    match_cols = [column for column in _OBJECT_MATCH_COLUMNS if column in frame.columns]
+    if bool(eligible.any()) and match_cols:
+        chosen = frame.loc[eligible.to_numpy()].sort_values(
+            "match_sep_arcsec", kind="mergesort", na_position="last"
+        )
+        chosen = chosen.drop_duplicates("tns_name", keep="first").set_index("tns_name")
+        summary = summary.join(chosen[match_cols], how="left")
+    summary = summary.reset_index()
+    if "visit_id" in summary.columns:
+        summary["visit_id"] = summary["visit_id"].map(
+            lambda value: "" if pd.isna(value) else visit_id_str(value)
+        )
+    summary = summary.reindex(columns=list(_OBJECT_SUMMARY_COLUMNS))
+    summary = summary.sort_values("best_sep_arcsec", kind="mergesort", na_position="last")
+    return summary.reset_index(drop=True)
+
+
+def _fileset_targets(
+    candidates, transient_matches, names=None, max_objects=None, max_sep_arcsec=None
+) -> pd.DataFrame:
+    """In-footprint match rows, optionally one closest match per object.
 
     Rows with an empty ``fileset`` never open a coadd. ``max_objects`` is
     applied after that filter so outside-footprint rows do not use up the cap.
+
+    ``max_sep_arcsec`` keeps the closest catalog match at or below that
+    separation, one row per object, sorted by separation. ``None`` keeps
+    every in-footprint row, including non-detections, in candidate order.
     """
     if transient_matches is None or len(transient_matches) == 0:
         return _empty_frame(TRANSIENT_COLUMNS)
@@ -1979,7 +2159,22 @@ def _fileset_targets(candidates, transient_matches, names=None, max_objects=None
     if names:
         wanted = {str(name) for name in names}
         foot = foot.loc[foot["tns_name"].isin(wanted)]
-    if candidates is not None and len(candidates) and len(foot):
+    if max_sep_arcsec is not None:
+        if "matched" in foot.columns:
+            matched = _as_bool(foot["matched"])
+        else:
+            matched = pd.Series(False, index=foot.index)
+        if "match_sep_arcsec" in foot.columns:
+            sep = pd.to_numeric(foot["match_sep_arcsec"], errors="coerce")
+        else:
+            sep = pd.Series(np.nan, index=foot.index)
+        keep = matched.to_numpy() & sep.notna().to_numpy() & (sep.to_numpy() <= max_sep_arcsec)
+        foot = foot.loc[keep].copy()
+        if len(foot) == 0:
+            return foot
+        foot = foot.sort_values("match_sep_arcsec", kind="mergesort")
+        foot = foot.drop_duplicates("tns_name", keep="first")
+    elif candidates is not None and len(candidates) and len(foot):
         order = pd.DataFrame(
             {
                 "tns_name": candidates["tns_name"].astype(str).to_numpy(),
@@ -2062,15 +2257,19 @@ def verification_cutouts(
     size_arcsec=DEFAULT_CUTOUT_ARCSEC,
     save_asdf=False,
     host_matches=None,
+    max_sep_arcsec=None,
 ):
-    """One coadd per skycell, one stamp at a time, for every in-footprint source.
+    """One coadd per skycell, one stamp at a time.
 
-    Matches and non-detections are both cut. A non-detection gets an
-    image-unit 5-sigma limit. Catalog fluxes are not replaced. PNG names
-    stay ``{tns_name}_{filter}_{visit_id}_transient.png``. Hosts are not
+    ``max_sep_arcsec`` keeps one stamp per object: the closest catalog
+    match at or below that separation. ``None`` cuts every in-footprint
+    source, match or not, so a non-detection gets an image-unit 5-sigma
+    limit. Catalog fluxes are not replaced. PNG names stay
+    ``{tns_name}_{filter}_{visit_id}_transient.png``. Hosts are not
     cut. Markers come from the neighborhood cache, not a second catalog
     download. A stamp whose PNG is already on disk is skipped, and the
-    match table is rewritten after each skycell.
+    match table is rewritten after each skycell. The full visit table is
+    what gets rewritten, not the per-object subset.
     """
     outdir = Path(outdir)
     if save_asdf:
@@ -2083,15 +2282,28 @@ def verification_cutouts(
         if "matched" in transient_matches.columns:
             transient_matches["matched"] = _as_bool(transient_matches["matched"])
     targets = _fileset_targets(
-        candidates, transient_matches, names=names, max_objects=max_objects
+        candidates,
+        transient_matches,
+        names=names,
+        max_objects=max_objects,
+        max_sep_arcsec=max_sep_arcsec,
     )
     if targets is None or len(targets) == 0:
-        print("no in-footprint cutout targets")
+        if max_sep_arcsec is None:
+            print("no in-footprint cutout targets")
+        else:
+            print(f"no cutout targets within {max_sep_arcsec:g} arcsec")
         return transient_matches, host_matches
 
     size_pix = max(int(round(size_arcsec / NOMINAL_PIXEL_SCALE_ARCSEC)), 8)
     n_fileset = int(targets["fileset"].nunique())
-    _log(f"cutout: start n={len(targets)} skycells={n_fileset} size_pix={size_pix} outdir={outdir}")
+    if max_sep_arcsec is None:
+        _log(f"cutout: start n={len(targets)} skycells={n_fileset} size_pix={size_pix} outdir={outdir}")
+    else:
+        _log(
+            f"cutout: start objects={len(targets)} within {max_sep_arcsec:g} arcsec "
+            f"skycells={n_fileset} size_pix={size_pix} outdir={outdir}"
+        )
     for fileset, group in targets.groupby("fileset", sort=False):
         fileset = str(fileset)
         _log(f"cutout: {fileset} n={len(group)}")
