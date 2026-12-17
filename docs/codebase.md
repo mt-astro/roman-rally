@@ -2,9 +2,9 @@
 
 ## Pipeline
 
-- `crossmatch.py` — TNS and SCAT loaders, declination-window visit cut, visit-level skycell selection, one-catalog-at-a-time match, neighborhood cache, `object_summary` (one row per TNS name), aperture limit, and cutouts that open one coadd per skycell. Roman imports are inside the MAST and cutout functions. `python crossmatch.py` prints the TNS prefilter counts and does not query MAST.
-- `crossmatch.ipynb` — manual driver. Config cell, then candidate, catalog, object-summary, and cutout cells. `DO_CATALOGS` and `DO_CUTOUTS` default to false. Products go to `products/tns/`. Cutouts use the closest catalog match per object within `CUTOUT_MATCH_ARCSEC` (0.25).
-- `products/` — created at runtime and gitignored. The TNS run writes `products/tns/candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, and `cutouts/*.png`. An earlier SCAT run may still have files in `products/` itself.
+- `crossmatch.py` — TNS and SCAT loaders, declination-window visit cut, visit-level skycell selection, one-catalog-at-a-time match, neighborhood cache, `object_summary` (one row per TNS name), Kron AB light curves (`save_light_curves`), aperture limit, and cutouts that open one coadd per skycell. Roman imports are inside the MAST and cutout functions. `python crossmatch.py` prints the TNS prefilter counts and does not query MAST.
+- `crossmatch.ipynb` — manual driver. Config cell, then candidate, catalog, object-summary, light-curve, and cutout cells. `DO_CATALOGS` and `DO_CUTOUTS` default to false. Products go to `products/tns/`. Light curves and cutouts use catalog matches within `CUTOUT_MATCH_ARCSEC` (0.25).
+- `products/` — created at runtime and gitignored. The TNS run writes `products/tns/candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, and `cutouts/*.png`. An earlier SCAT run may still have files in `products/` itself.
 
 ## Catalogs and visit lists
 

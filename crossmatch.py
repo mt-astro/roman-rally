@@ -2234,6 +2234,267 @@ def object_summary(transient_matches, max_sep_arcsec=DEFAULT_CUTOUT_MATCH_ARCSEC
     return summary.reset_index(drop=True)
 
 
+# Stable across objects so F146 is the same color on every light curve.
+_FILTER_COLORS = {
+    "F062": "#1f77b4",
+    "F087": "#17becf",
+    "F106": "#2ca02c",
+    "F129": "#bcbd22",
+    "F146": "#ff7f0e",
+    "F158": "#d62728",
+    "F184": "#9467bd",
+    "F213": "#8c564b",
+}
+
+_LIGHTCURVE_COLUMNS = (
+    "tns_name",
+    "type",
+    "visit_id",
+    "dataset",
+    "band",
+    "mjd",
+    "kron_abmag",
+    "kron_abmag_err",
+    "match_sep_arcsec",
+)
+
+
+def _measurement_band(optical_element, filters) -> str:
+    band = filter_name(optical_element) or filter_name(filters)
+    if band:
+        return band
+    text = str(optical_element or "").strip()
+    if text.lower() in {"", "nan", "none"}:
+        return "unknown"
+    return text
+
+
+def _mjd_from_utc(times) -> pd.Series:
+    """MJD from visit ``start_utc``. Unparseable values are NaN."""
+    utc = pd.to_datetime(times, utc=True, errors="coerce")
+    epoch = pd.Timestamp("1858-11-17", tz="UTC")
+    return (utc - epoch) / pd.Timedelta(days=1)
+
+
+def _within_cutout_match(frame, max_sep_arcsec) -> pd.Series:
+    """Catalog matches the cutout cell would accept, before the photometry cut."""
+    if "matched" in frame.columns:
+        keep = _as_bool(frame["matched"])
+    else:
+        keep = pd.Series(False, index=frame.index)
+    if "fileset" in frame.columns:
+        keep = keep & _nonempty_fileset(frame["fileset"])
+    if max_sep_arcsec is None:
+        return keep
+    if "match_sep_arcsec" not in frame.columns:
+        return pd.Series(False, index=frame.index)
+    sep = pd.to_numeric(frame["match_sep_arcsec"], errors="coerce")
+    return keep & sep.notna() & (sep <= float(max_sep_arcsec))
+
+
+def _visit_starts(candidates) -> pd.DataFrame:
+    columns = ["tns_name", "visit_id", "start_utc"]
+    if candidates is None or len(candidates) == 0:
+        return _empty_frame(columns)
+    if any(column not in candidates.columns for column in columns):
+        return _empty_frame(columns)
+    times = candidates.loc[:, columns].copy()
+    times["tns_name"] = times["tns_name"].astype(str)
+    times["visit_id"] = times["visit_id"].map(visit_id_str)
+    return times.drop_duplicates(["tns_name", "visit_id"], keep="first")
+
+
+def light_curve_rows(
+    transient_matches,
+    candidates,
+    max_sep_arcsec=DEFAULT_CUTOUT_MATCH_ARCSEC,
+    min_points=2,
+) -> pd.DataFrame:
+    """Kron AB measurements to plot, one row per visit.
+
+    A point is a catalog match at or below ``max_sep_arcsec`` with a
+    fileset and a finite ``kron_abmag``. ``None`` keeps every catalog
+    match. Time is
+    ``candidates.start_utc`` joined on ``tns_name`` and ``visit_id``.
+    Rows with no parseable start are dropped. Objects with fewer than
+    ``min_points`` remaining rows are dropped. A repeated visit keeps
+    the closer separation.
+    """
+    if (
+        transient_matches is None
+        or len(transient_matches) == 0
+        or "tns_name" not in getattr(transient_matches, "columns", [])
+        or "kron_abmag" not in transient_matches.columns
+    ):
+        print("light curves: no Kron magnitudes in the match table", flush=True)
+        return _empty_frame(_LIGHTCURVE_COLUMNS)
+
+    frame = transient_matches.loc[_within_cutout_match(transient_matches, max_sep_arcsec)].copy()
+    if len(frame) == 0:
+        print("light curves: no catalog matches inside the separation cut", flush=True)
+        return _empty_frame(_LIGHTCURVE_COLUMNS)
+    frame["tns_name"] = frame["tns_name"].astype(str)
+    frame["visit_id"] = frame["visit_id"].map(visit_id_str)
+    frame["kron_abmag"] = pd.to_numeric(frame["kron_abmag"], errors="coerce")
+    frame = frame.loc[frame["kron_abmag"].notna()]
+    if "match_sep_arcsec" in frame.columns:
+        frame["match_sep_arcsec"] = pd.to_numeric(frame["match_sep_arcsec"], errors="coerce")
+        frame = frame.sort_values("match_sep_arcsec", kind="mergesort", na_position="last")
+    frame = frame.drop_duplicates(["tns_name", "visit_id"], keep="first")
+    n_mag = len(frame)
+    if n_mag == 0:
+        print("light curves: no finite Kron magnitudes inside the separation cut", flush=True)
+        return _empty_frame(_LIGHTCURVE_COLUMNS)
+
+    starts = _visit_starts(candidates)
+    frame = frame.merge(starts, on=["tns_name", "visit_id"], how="left")
+    frame["mjd"] = _mjd_from_utc(frame["start_utc"]) if "start_utc" in frame.columns else np.nan
+    n_no_time = int(frame["mjd"].isna().sum())
+    frame = frame.loc[frame["mjd"].notna()]
+    if len(frame) == 0:
+        print(
+            f"light curves: {n_mag} magnitudes, none with a visit start",
+            flush=True,
+        )
+        return _empty_frame(_LIGHTCURVE_COLUMNS)
+
+    sizes = frame.groupby("tns_name", sort=False).size()
+    keep = sizes[sizes >= int(min_points)].index
+    n_short = int((sizes < int(min_points)).sum())
+    frame = frame.loc[frame["tns_name"].isin(keep)]
+    n_obj = int(frame["tns_name"].nunique()) if len(frame) else 0
+    print(
+        f"light curves: {n_obj} objects, {len(frame)} points; "
+        f"{n_no_time} matches had no visit start; "
+        f"{n_short} objects had fewer than {int(min_points)} points",
+        flush=True,
+    )
+    if len(frame) == 0:
+        return _empty_frame(_LIGHTCURVE_COLUMNS)
+
+    if "optical_element" in frame.columns:
+        optical = frame["optical_element"].tolist()
+    else:
+        optical = [""] * len(frame)
+    if "filters" in frame.columns:
+        filters = frame["filters"].tolist()
+    else:
+        filters = [""] * len(frame)
+    err = (
+        pd.to_numeric(frame["kron_abmag_err"], errors="coerce")
+        if "kron_abmag_err" in frame.columns
+        else np.nan
+    )
+    points = pd.DataFrame(
+        {
+            "tns_name": frame["tns_name"].to_numpy(),
+            "type": (
+                frame["type"].map(lambda value: "" if pd.isna(value) else str(value)).to_numpy()
+                if "type" in frame.columns
+                else ""
+            ),
+            "visit_id": frame["visit_id"].to_numpy(),
+            "dataset": (
+                frame["dataset"].map(lambda value: "" if pd.isna(value) else str(value)).to_numpy()
+                if "dataset" in frame.columns
+                else ""
+            ),
+            "band": [_measurement_band(opt, filt) for opt, filt in zip(optical, filters)],
+            "mjd": frame["mjd"].to_numpy(dtype=float),
+            "kron_abmag": frame["kron_abmag"].to_numpy(dtype=float),
+            "kron_abmag_err": np.asarray(err, dtype=float),
+            "match_sep_arcsec": (
+                frame["match_sep_arcsec"].to_numpy(dtype=float)
+                if "match_sep_arcsec" in frame.columns
+                else np.nan
+            ),
+        }
+    )
+    return points.sort_values(["tns_name", "mjd"], kind="mergesort").reset_index(drop=True)
+
+
+def _plot_light_curve(group, path):
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FormatStrFormatter, MaxNLocator
+
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    bands = sorted(
+        set(group["band"]),
+        key=lambda band: (0, int(band[1:])) if re.fullmatch(r"F\d{3}", band) else (1, band),
+    )
+    fallback = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    extra = 0
+    for band in bands:
+        part = group.loc[group["band"] == band].sort_values("mjd")
+        color = _FILTER_COLORS.get(band)
+        if color is None:
+            color = fallback[extra % len(fallback)]
+            extra += 1
+        err = part["kron_abmag_err"].to_numpy(dtype=float)
+        err = np.where(np.isfinite(err), err, 0.0)
+        ax.errorbar(
+            part["mjd"].to_numpy(dtype=float),
+            part["kron_abmag"].to_numpy(dtype=float),
+            yerr=err,
+            fmt="o",
+            linestyle="-",
+            ms=4.5,
+            lw=0.8,
+            capsize=2,
+            color=color,
+            label=band,
+        )
+    ax.invert_yaxis()
+    span = float(group["mjd"].max() - group["mjd"].min())
+    decimals = 2 if span < 3 else 1 if span < 20 else 0
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
+    ax.xaxis.set_major_formatter(FormatStrFormatter(f"%.{decimals}f"))
+    ax.tick_params(axis="x", labelrotation=25)
+    for label in ax.get_xticklabels():
+        label.set_ha("right")
+    ax.set_xlabel("MJD")
+    ax.set_ylabel("Kron AB mag")
+    name = str(group["tns_name"].iloc[0])
+    kind = str(group["type"].iloc[0] or "").strip() if "type" in group.columns else ""
+    if kind.lower() in {"nan", "none"}:
+        kind = ""
+    ax.set_title(f"{name} ({kind})" if kind else name)
+    ax.legend(frameon=False)
+    ax.grid(True, alpha=0.3)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_light_curves(
+    transient_matches,
+    candidates,
+    outdir,
+    max_sep_arcsec=DEFAULT_CUTOUT_MATCH_ARCSEC,
+    min_points=2,
+) -> pd.DataFrame:
+    """Write one Kron AB light curve per object with at least two points.
+
+    See ``light_curve_rows`` for which rows are drawn. Filters share the
+    axes. PNGs are ``{outdir}/lightcurves/{tns_name}.png`` and are
+    overwritten. Returns the plotted rows. An empty selection writes
+    nothing.
+    """
+    points = light_curve_rows(
+        transient_matches,
+        candidates,
+        max_sep_arcsec=max_sep_arcsec,
+        min_points=min_points,
+    )
+    if len(points) == 0:
+        return points
+    directory = Path(outdir) / "lightcurves"
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, group in points.groupby("tns_name", sort=False):
+        _plot_light_curve(group, directory / f"{name}.png")
+    print(f"light curves: wrote {directory}", flush=True)
+    return points
+
+
 def _fileset_targets(
     candidates, transient_matches, names=None, max_objects=None, max_sep_arcsec=None
 ) -> pd.DataFrame:

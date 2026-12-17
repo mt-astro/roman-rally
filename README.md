@@ -59,4 +59,12 @@ transient_matches, host_matches = crossmatch_candidates(
 
 `host_matches` is empty on this pass. Widen the test by editing the notebook config, not by looping every source. `DATASETS = ["E"]` is the smoke test. `MATCH_RADIUS_ARCSEC` is the match radius at the TNS coordinate.
 
-Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, and `cutouts/*.png`.
+Light curves use the match table and the candidate start times. No MAST query. One PNG per object with at least two Kron AB magnitudes inside the cutout separation:
+
+```python
+from crossmatch import save_light_curves
+
+points = save_light_curves(transient_matches, candidates, "products/tns", max_sep_arcsec=0.25)
+```
+
+Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, and `cutouts/*.png`.
