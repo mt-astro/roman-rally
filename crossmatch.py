@@ -38,10 +38,15 @@ DEFAULT_CUTOUT_ARCSEC = 15.0
 DEFAULT_CUTOUT_MATCH_ARCSEC = 0.25
 
 # Nominal WFI scale. Used to place a 0.4 arcsec aperture on a cutout,
-# not to calibrate fluxes. Lite cutouts do not carry a zeropoint.
+# not to calibrate fluxes. Lite cutouts do not carry a zeropoint, so the
+# aperture sum stays in image units. The sky annulus is still subtracted:
+# it is the local background for that sum and for the 5-sigma limit.
 NOMINAL_PIXEL_SCALE_ARCSEC = 0.11
 APERTURE_RADIUS_ARCSEC = 0.4
-ANNULUS_ARCSEC = (2.4, 2.8)
+# The old 2.4–2.8 arcsec ring was about four pixels wide and hugged the
+# source. 3.5–6.5 arcsec is a real background sample and still fits in a
+# 15 arcsec stamp (half-width 7.5).
+ANNULUS_ARCSEC = (3.5, 6.5)
 
 # MAST mission cone searches reject radii above this.
 MAST_MAX_RADIUS_ARCMIN = 30.0
@@ -1478,9 +1483,10 @@ def _float_image(data):
 def measure_aperture(data, position, pixel_scale_arcsec=NOMINAL_PIXEL_SCALE_ARCSEC):
     """0.4 arcsec aperture sum and a 5-sigma limit on a cutout array.
 
-    Sky is the median in a 2.4–2.8 arcsec annulus. The limit is
+    Sky is the median in a 3.5–6.5 arcsec annulus. The limit is
     ``5 * robust_rms * sqrt(aperture area)`` in image units. Lite ASDF
     cutouts do not include a photometric zeropoint, so AB mag is left blank.
+    The missing zeropoint does not skip the sky subtraction.
     """
     from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 
@@ -1891,13 +1897,49 @@ def _marker_if_inside(cut, shape, ra, dec, label, shift=None):
     return "on", (x, y, label)
 
 
-def _plot_circle(ax, x, y, radius, color, lw=2.2, ls="-"):
-    """Circle as a line, with a black halo so it shows on the gray image."""
-    theta = np.linspace(0.0, 2.0 * np.pi, 256)
+def _display_limits(image):
+    """Zscale limits. A flat or failed stretch falls back to percentiles."""
+    finite = np.isfinite(image)
+    if not np.any(finite):
+        return None, None
+    sample = np.where(finite, image, np.median(image[finite]))
+    try:
+        from astropy.visualization import ZScaleInterval
+
+        vmin, vmax = ZScaleInterval(contrast=0.25).get_limits(sample)
+    except Exception:
+        vmin, vmax = np.percentile(sample, [20, 99])
+    vmin, vmax = float(vmin), float(vmax)
+    if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
+        vmin, vmax = np.percentile(image[finite], [20, 99])
+        vmin, vmax = float(vmin), float(vmax)
+    return vmin, vmax
+
+
+def _plot_circle(ax, x, y, radius, color, lw=0.8, ls="-", halo=True):
+    """Circle as a line. The halo is a thin understroke, not a second ring."""
+    theta = np.linspace(0.0, 2.0 * np.pi, 360)
     xs = float(x) + float(radius) * np.cos(theta)
     ys = float(y) + float(radius) * np.sin(theta)
-    ax.plot(xs, ys, color="k", lw=lw + 2.2, ls=ls, solid_capstyle="round", zorder=5)
-    ax.plot(xs, ys, color=color, lw=lw, ls=ls, solid_capstyle="round", zorder=6)
+    if halo:
+        ax.plot(xs, ys, color="k", lw=lw + 0.6, ls=ls, solid_capstyle="round", zorder=4)
+    ax.plot(xs, ys, color=color, lw=lw, ls=ls, solid_capstyle="round", zorder=5)
+
+
+def _edge_ticks(ax, x, y, color):
+    """Ticks on the bottom and right spines at the source pixel.
+
+    Nothing is drawn through the source. The mixed transforms keep the
+    tick on the spine while ``x`` and ``y`` stay in image pixels.
+    """
+    kw = dict(color="k", lw=2.2, clip_on=False, zorder=7, solid_capstyle="butt")
+    ax.plot([x, x], [-0.018, 0.055], transform=ax.get_xaxis_transform(), **kw)
+    ax.plot([0.945, 1.018], [y, y], transform=ax.get_yaxis_transform(), **kw)
+    kw["color"] = color
+    kw["lw"] = 1.3
+    kw["zorder"] = 8
+    ax.plot([x, x], [-0.018, 0.055], transform=ax.get_xaxis_transform(), **kw)
+    ax.plot([0.945, 1.018], [y, y], transform=ax.get_yaxis_transform(), **kw)
 
 
 def _save_preview(path, data, title, measured_xy, center_label, other=None, catalog=None):
@@ -1905,19 +1947,25 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
 
     Circle radii use the same nominal 0.11 arcsec/pixel as
     ``measure_aperture``, so they outline the pixels that were summed.
-    Catalog positions and the other SCAT coordinate use the cutout WCS.
-    A position that misses the stamp is not drawn.
+    The source is marked with ticks on the bottom and right spines.
+    Catalog markers inside the aperture are left off so they do not cover
+    those pixels. A position that misses the stamp is not drawn.
     """
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
     image = _float_image(data)
-    fig, ax = plt.subplots(figsize=(5.2, 5.2))
-    finite = image[np.isfinite(image)]
-    vmin = vmax = None
-    if finite.size:
-        vmin, vmax = np.nanpercentile(finite, [5, 99])
-    ax.imshow(image, origin="lower", cmap="gray_r", vmin=vmin, vmax=vmax, zorder=0)
+    fig, ax = plt.subplots(figsize=(4.8, 4.8))
+    vmin, vmax = _display_limits(image)
+    ax.imshow(
+        image,
+        origin="lower",
+        cmap="gray",
+        vmin=vmin,
+        vmax=vmax,
+        interpolation="nearest",
+        zorder=0,
+    )
     scale = NOMINAL_PIXEL_SCALE_ARCSEC
     radius = APERTURE_RADIUS_ARCSEC / scale
     inner = ANNULUS_ARCSEC[0] / scale
@@ -1925,43 +1973,36 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     x, y = float(measured_xy[0]), float(measured_xy[1])
     handles = []
     # Rings first, and as lines rather than patches, so a later marker
-    # failure cannot leave an unmarked PNG.
-    _plot_circle(ax, x, y, outer, "C1", lw=2.0, ls="--")
-    _plot_circle(ax, x, y, inner, "C1", lw=2.0, ls="--")
-    _plot_circle(ax, x, y, radius, "C1", lw=2.2, ls="-")
-    ax.plot([x - radius, x + radius], [y, y], color="k", lw=3.0, zorder=5)
-    ax.plot([x - radius, x + radius], [y, y], color="C1", lw=1.4, zorder=6)
-    ax.plot([x, x], [y - radius, y + radius], color="k", lw=3.0, zorder=5)
-    ax.plot([x, x], [y - radius, y + radius], color="C1", lw=1.4, zorder=6)
-    handles.append(Line2D([0], [0], color="C1", lw=2.2, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
+    # failure cannot leave an unmarked PNG. The sky ring is light and
+    # dashed; the aperture is the only solid circle on the source.
+    _plot_circle(ax, x, y, outer, "#d0d0d0", lw=0.7, ls="--", halo=False)
+    _plot_circle(ax, x, y, inner, "#d0d0d0", lw=0.7, ls="--", halo=False)
+    _plot_circle(ax, x, y, radius, "#e69f00", lw=0.9, ls="-")
+    handles.append(Line2D([0], [0], color="#e69f00", lw=1.2, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
     handles.append(
         Line2D(
             [0],
             [0],
-            color="C1",
-            lw=2.0,
+            color="#d0d0d0",
+            lw=1.0,
             ls="--",
             label=f"sky {ANNULUS_ARCSEC[0]:g}–{ANNULUS_ARCSEC[1]:g}\"",
         )
     )
-    ax.annotate(
-        center_label,
-        (x, y),
-        textcoords="offset points",
-        xytext=(6, 6),
-        color="w",
-        fontsize=8,
-        zorder=7,
-        bbox={"boxstyle": "round,pad=0.15", "fc": "k", "ec": "C1", "alpha": 0.8},
-    )
+    _edge_ticks(ax, x, y, "#e69f00")
+    handles.append(Line2D([0], [0], color="#e69f00", lw=1.6, label=f"{center_label} (ticks)"))
 
     try:
         if catalog is not None and len(catalog) > 0:
             cx = catalog["x"].to_numpy(dtype=float)
             cy = catalog["y"].to_numpy(dtype=float)
-            close = catalog["sep_arcsec"].to_numpy(dtype=float) <= ANNULUS_ARCSEC[1]
+            sep = catalog["sep_arcsec"].to_numpy(dtype=float)
+            # The match itself sits inside the aperture. A marker there
+            # covers the pixels the ticks were meant to leave clear.
+            visible = sep > APERTURE_RADIUS_ARCSEC
+            close = visible & (sep <= ANNULUS_ARCSEC[1])
             extended = catalog["extended"].to_numpy().astype(bool)
-            far = ~close
+            far = visible & ~close
 
             def _marks(mask, style, color, size):
                 if not np.any(mask):
@@ -1971,23 +2012,23 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
                     cy[mask],
                     style,
                     color="k",
-                    ms=size + 2,
+                    ms=size + 1.2,
                     mfc="none",
-                    mew=2.4,
+                    mew=1.1,
                     zorder=5,
                 )
-                ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=1.2, zorder=6)
+                ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=0.7, zorder=6)
 
-            _marks(far & ~extended, "+", "c", 7)
-            _marks(far & extended, "s", "c", 6)
-            _marks(close & ~extended, "+", "m", 8)
-            _marks(close & extended, "s", "m", 7)
-            handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
-            handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
+            _marks(far & ~extended, "+", "c", 6)
+            _marks(far & extended, "s", "c", 5)
+            _marks(close & ~extended, "+", "m", 6)
+            _marks(close & extended, "s", "m", 5)
+            if np.any(far & ~extended):
+                handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
+            if np.any(far & extended):
+                handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
             if np.any(close):
-                handles.append(
-                    Line2D([0], [0], marker="+", color="m", lw=0, label=f"within {ANNULUS_ARCSEC[1]:g}\"")
-                )
+                handles.append(Line2D([0], [0], marker="+", color="m", lw=0, label="inside sky"))
         if other is not None:
             ox, oy, olabel = other
             _plot_circle(ax, ox, oy, radius, "C3", lw=2.0, ls="-")
@@ -2012,8 +2053,28 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     ax.set_title(title, fontsize=9)
     ax.set_xlabel("column")
     ax.set_ylabel("row")
+    ax.spines["top"].set_visible(False)
+    ax.spines["left"].set_visible(False)
+    ax.yaxis.tick_right()
+    ax.yaxis.set_label_position("right")
+    ax.tick_params(
+        axis="both",
+        which="both",
+        direction="in",
+        top=False,
+        left=False,
+        right=True,
+        bottom=True,
+        labelsize=7,
+        length=3.0,
+        width=0.6,
+        colors="0.25",
+    )
+    for spine in ax.spines.values():
+        spine.set_color("0.35")
+        spine.set_linewidth(0.6)
     if handles:
-        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, fontsize=7, frameon=False)
+        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=7, frameon=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
