@@ -1312,7 +1312,7 @@ def crossmatch_candidates(
     Host coordinates are not matched; the returned host frame is empty.
 
     ``outdir`` appends ``transient_matches.csv`` after each visit and writes
-    ``neighborhoods/`` for cutout markers. A later run skips visit ids already
+    ``neighborhoods/``. The stamp does not mark those rows. A later run skips visit ids already
     in that file unless ``recompute`` is true.
     """
     if neighborhood_radius_arcsec is None:
@@ -1926,30 +1926,32 @@ def _plot_circle(ax, x, y, radius, color, lw=0.8, ls="-", halo=True):
     ax.plot(xs, ys, color=color, lw=lw, ls=ls, solid_capstyle="round", zorder=5)
 
 
-def _edge_ticks(ax, x, y, color):
-    """Ticks on the bottom and right spines at the source pixel.
+def _source_ticks(ax, x, y, radius, color):
+    """Ticks just below and just to the right of the source.
 
-    Nothing is drawn through the source. The mixed transforms keep the
-    tick on the spine while ``x`` and ``y`` stay in image pixels.
+    Image pixels, origin lower. The gap is the aperture plus a couple
+    of pixels, so the marks sit next to the source and do not cross it.
+    They are not axis ticks.
     """
-    kw = dict(color="k", lw=2.2, clip_on=False, zorder=7, solid_capstyle="butt")
-    ax.plot([x, x], [-0.018, 0.055], transform=ax.get_xaxis_transform(), **kw)
-    ax.plot([0.945, 1.018], [y, y], transform=ax.get_yaxis_transform(), **kw)
-    kw["color"] = color
-    kw["lw"] = 1.3
-    kw["zorder"] = 8
-    ax.plot([x, x], [-0.018, 0.055], transform=ax.get_xaxis_transform(), **kw)
-    ax.plot([0.945, 1.018], [y, y], transform=ax.get_yaxis_transform(), **kw)
+    gap = float(radius) + 2.0
+    length = 4.0
+    x = float(x)
+    y = float(y)
+    segments = (
+        ([x + gap, x + gap + length], [y, y]),
+        ([x, x], [y - gap - length, y - gap]),
+    )
+    for xs, ys in segments:
+        ax.plot(xs, ys, color="k", lw=2.2, solid_capstyle="butt", zorder=7)
+        ax.plot(xs, ys, color=color, lw=1.3, solid_capstyle="butt", zorder=8)
 
 
-def _save_preview(path, data, title, measured_xy, center_label, other=None, catalog=None):
-    """PNG with the measured aperture, sky annulus, and on-stamp markers.
+def _save_preview(path, data, title, measured_xy, center_label, other=None):
+    """PNG of the stamp. The aperture and sky annulus are not drawn.
 
-    Circle radii use the same nominal 0.11 arcsec/pixel as
-    ``measure_aperture``, so they outline the pixels that were summed.
-    The source is marked with ticks on the bottom and right spines.
-    Catalog markers inside the aperture are left off so they do not cover
-    those pixels. A position that misses the stamp is not drawn.
+    The source is marked with ticks just below it and just to its right.
+    Nearby catalog sources are not marked. A position that misses the
+    stamp is not drawn.
     """
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
@@ -1968,67 +1970,12 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     )
     scale = NOMINAL_PIXEL_SCALE_ARCSEC
     radius = APERTURE_RADIUS_ARCSEC / scale
-    inner = ANNULUS_ARCSEC[0] / scale
-    outer = ANNULUS_ARCSEC[1] / scale
     x, y = float(measured_xy[0]), float(measured_xy[1])
     handles = []
-    # Rings first, and as lines rather than patches, so a later marker
-    # failure cannot leave an unmarked PNG. The sky ring is light and
-    # dashed; the aperture is the only solid circle on the source.
-    _plot_circle(ax, x, y, outer, "#d0d0d0", lw=0.7, ls="--", halo=False)
-    _plot_circle(ax, x, y, inner, "#d0d0d0", lw=0.7, ls="--", halo=False)
-    _plot_circle(ax, x, y, radius, "#e69f00", lw=0.9, ls="-")
-    handles.append(Line2D([0], [0], color="#e69f00", lw=1.2, label=f"{APERTURE_RADIUS_ARCSEC:g}\" aperture"))
-    handles.append(
-        Line2D(
-            [0],
-            [0],
-            color="#d0d0d0",
-            lw=1.0,
-            ls="--",
-            label=f"sky {ANNULUS_ARCSEC[0]:g}–{ANNULUS_ARCSEC[1]:g}\"",
-        )
-    )
-    _edge_ticks(ax, x, y, "#e69f00")
+    _source_ticks(ax, x, y, radius, "#e69f00")
     handles.append(Line2D([0], [0], color="#e69f00", lw=1.6, label=f"{center_label} (ticks)"))
 
     try:
-        if catalog is not None and len(catalog) > 0:
-            cx = catalog["x"].to_numpy(dtype=float)
-            cy = catalog["y"].to_numpy(dtype=float)
-            sep = catalog["sep_arcsec"].to_numpy(dtype=float)
-            # The match itself sits inside the aperture. A marker there
-            # covers the pixels the ticks were meant to leave clear.
-            visible = sep > APERTURE_RADIUS_ARCSEC
-            close = visible & (sep <= ANNULUS_ARCSEC[1])
-            extended = catalog["extended"].to_numpy().astype(bool)
-            far = visible & ~close
-
-            def _marks(mask, style, color, size):
-                if not np.any(mask):
-                    return
-                ax.plot(
-                    cx[mask],
-                    cy[mask],
-                    style,
-                    color="k",
-                    ms=size + 1.2,
-                    mfc="none",
-                    mew=1.1,
-                    zorder=5,
-                )
-                ax.plot(cx[mask], cy[mask], style, color=color, ms=size, mfc="none", mew=0.7, zorder=6)
-
-            _marks(far & ~extended, "+", "c", 6)
-            _marks(far & extended, "s", "c", 5)
-            _marks(close & ~extended, "+", "m", 6)
-            _marks(close & extended, "s", "m", 5)
-            if np.any(far & ~extended):
-                handles.append(Line2D([0], [0], marker="+", color="c", lw=0, label="catalog"))
-            if np.any(far & extended):
-                handles.append(Line2D([0], [0], marker="s", color="c", lw=0, mfc="none", label="extended"))
-            if np.any(close):
-                handles.append(Line2D([0], [0], marker="+", color="m", lw=0, label="inside sky"))
         if other is not None:
             ox, oy, olabel = other
             _plot_circle(ax, ox, oy, radius, "C3", lw=2.0, ls="-")
@@ -2080,8 +2027,40 @@ def _save_preview(path, data, title, measured_xy, center_label, other=None, cata
     plt.close(fig)
     _log(
         f"cutout: wrote {path.name} ({path.stat().st_size} bytes) "
-        f"aperture r={radius:.1f}px annulus {inner:.1f}-{outer:.1f}px at ({x:.1f}, {y:.1f})"
+        f"ticks at ({x:.1f}, {y:.1f})"
     )
+
+
+def _write_cutout_fits(path, data, position, name, ra, dec, band, visit_id):
+    """Write the science stamp. Returns an error string, or '' on success.
+
+    The parent gwcs is not a FITS WCS for this stamp, so the header records
+    the TNS coordinate and the source pixel and does not claim a WCS.
+    """
+    try:
+        from astropy.io import fits
+    except Exception as exc:
+        return f"fits not written: {type(exc).__name__}: {exc}"
+    image = _float_image(data)
+    header = fits.Header()
+    header["OBJECT"] = (str(name), "TNS name")
+    header["FILTER"] = (str(band), "WFI filter")
+    header["VISIT"] = (str(visit_id), "visit id")
+    if np.isfinite(ra):
+        header["RA_OBJ"] = (float(ra), "TNS RA deg")
+    if np.isfinite(dec):
+        header["DEC_OBJ"] = (float(dec), "TNS Dec deg")
+    header["XSRC"] = (float(position[0]), "source column, 0-based")
+    header["YSRC"] = (float(position[1]), "source row, 0-based")
+    header["PIXSCAL"] = (float(NOMINAL_PIXEL_SCALE_ARCSEC), "nominal arcsec/pix")
+    header.add_comment("No WCS. The parent gwcs is not this stamp.")
+    header.add_comment("Array row 0 is the bottom of the PNG.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fits.PrimaryHDU(image, header=header).writeto(path, overwrite=True)
+    except Exception as exc:
+        return f"fits not written: {type(exc).__name__}: {exc}"
+    return ""
 
 
 def _write_asdf(made, stem_path):
@@ -2552,8 +2531,8 @@ def _fileset_targets(
     return foot.reset_index(drop=True)
 
 
-def _cut_stamp(cutter, record, transient_matches, neighborhood, outdir, size_arcsec):
-    """One stamp from an already-open coadd. Catalog markers come from disk."""
+def _cut_stamp(cutter, record, transient_matches, outdir):
+    """One stamp from an already-open coadd. Nearby catalog sources are not marked."""
     cut = cutter.cut(record.ra, record.dec)
     try:
         data = _float_image(cut.data)
@@ -2561,24 +2540,7 @@ def _cut_stamp(cutter, record, transient_matches, neighborhood, outdir, size_arc
         measurement = measure_aperture(data, position)
         band = filter_name(getattr(record, "filters", "")) or "band"
         png = outdir / "cutouts" / f"{record.tns_name}_{band}_{record.visit_id}_transient.png"
-        shift, wcs_err = _anchor_shift(cut, record.ra, record.dec, position)
-        overlay = None
-        if wcs_err:
-            _log(f"cutout: {record.tns_name} WCS failed: {wcs_err}")
-        elif neighborhood is not None:
-            nearby = _catalog_near(
-                neighborhood,
-                record.ra,
-                record.dec,
-                size_arcsec / 2.0 + 1.0,
-                band=band,
-            )
-            overlay = _overlay_catalog(cut, data.shape, nearby, shift=shift)
-            if overlay is None:
-                _log(f"cutout: {record.tns_name} no cutout WCS; catalog not drawn")
-            else:
-                n_close = int(np.count_nonzero(overlay["sep_arcsec"].to_numpy() <= ANNULUS_ARCSEC[1]))
-                _log(f"cutout: {record.tns_name} catalog on stamp={len(overlay)} within annulus={n_close}")
+        fits_path = png.with_suffix(".fits")
         _log(f"cutout: {record.tns_name} {record.visit_id} write {png.name}")
         _save_preview(
             png,
@@ -2586,9 +2548,21 @@ def _cut_stamp(cutter, record, transient_matches, neighborhood, outdir, size_arc
             f"{record.tns_name} {band} source",
             position,
             "source",
-            other=None,
-            catalog=overlay,
         )
+        fits_note = _write_cutout_fits(
+            fits_path,
+            data,
+            position,
+            record.tns_name,
+            record.ra,
+            record.dec,
+            band,
+            record.visit_id,
+        )
+        if fits_note:
+            _log(f"cutout: {record.tns_name} {fits_note}")
+        else:
+            _log(f"cutout: wrote {fits_path.name} ({fits_path.stat().st_size} bytes)")
         _apply_limit(
             transient_matches,
             record.tns_name,
@@ -2623,15 +2597,16 @@ def verification_cutouts(
     match at or below that separation. ``None`` cuts every in-footprint
     source, match or not, so a non-detection gets an image-unit 5-sigma
     limit. Catalog fluxes are not replaced. PNG names stay
-    ``{tns_name}_{filter}_{visit_id}_transient.png``. Hosts are not
-    cut. Markers come from the neighborhood cache, not a second catalog
-    download. A stamp whose PNG is already on disk is skipped, and the
-    match table is rewritten after each skycell. The full visit table is
-    what gets rewritten, not the per-object subset.
+    ``{tns_name}_{filter}_{visit_id}_transient.png``, with a FITS
+    sibling of the same science array and no WCS. Hosts are not cut,
+    and nearby catalog sources are not marked. A stamp whose PNG is
+    already on disk is skipped, and the match table is rewritten after
+    each skycell. The full visit table is what gets rewritten, not the
+    per-object subset.
     """
     outdir = Path(outdir)
     if save_asdf:
-        _log("cutout: ASDF write is not done on the one-stamp path; PNG only")
+        _log("cutout: ASDF write is not done on the one-stamp path; PNG and FITS")
     if transient_matches is not None and len(transient_matches):
         if "visit_id" in transient_matches.columns:
             transient_matches["visit_id"] = transient_matches["visit_id"].map(visit_id_str)
@@ -2672,9 +2647,6 @@ def verification_cutouts(
                 continue
             uri = _coadd_uri(missions, one_row)
             _log(f"cutout: {fileset} coadd={_uri_label(uri)}")
-            neighborhood = load_neighborhood(outdir, fileset)
-            if neighborhood is None:
-                _log(f"cutout: {fileset} neighborhood cache missing; catalog markers skipped")
             with _CoaddCutter(uri, size_pix) as cutter:
                 for record in group.itertuples(index=False):
                     try:
@@ -2682,9 +2654,7 @@ def verification_cutouts(
                             cutter,
                             record,
                             transient_matches,
-                            neighborhood,
                             outdir,
-                            size_arcsec,
                         )
                     except Exception as exc:
                         import traceback
