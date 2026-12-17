@@ -67,4 +67,10 @@ from crossmatch import save_light_curves
 points = save_light_curves(transient_matches, candidates, "products/tns", max_sep_arcsec=0.25)
 ```
 
-Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, and `cutouts/*.png`.
+One page per matched object, after the light curves and cutouts exist. No MAST query. The page puts the stamp next to the light curve and adds the prefix, groups, internal names, reporters, and ADS bibcodes from `tns/tns_public_objects.csv`:
+
+```bash
+python review_pages.py
+```
+
+Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, `cutouts/*.png`, and `matched_pages.pdf`.

@@ -4,12 +4,13 @@
 
 - `crossmatch.py` — TNS and SCAT loaders, declination-window visit cut, visit-level skycell selection, one-catalog-at-a-time match, neighborhood cache, `object_summary` (one row per TNS name), Kron AB light curves (`save_light_curves`), aperture limit, and cutouts that open one coadd per skycell. Roman imports are inside the MAST and cutout functions. `python crossmatch.py` prints the TNS prefilter counts and does not query MAST.
 - `crossmatch.ipynb` — manual driver. Config cell, then candidate, catalog, object-summary, light-curve, and cutout cells. `DO_CATALOGS` and `DO_CUTOUTS` default to false. Products go to `products/tns/`. Light curves and cutouts use catalog matches within `CUTOUT_MATCH_ARCSEC` (0.25).
-- `products/` — created at runtime and gitignored. The TNS run writes `products/tns/candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, and `cutouts/*.png`. An earlier SCAT run may still have files in `products/` itself.
+- `review_pages.py` — local only. One PDF page per matched object: the cutout PNG, the light-curve PNG when it exists, and TNS-dump fields. Writes `products/tns/matched_pages.pdf`. Does not query MAST.
+- `products/` — created at runtime and gitignored. The TNS run writes `products/tns/candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, `cutouts/*.png`, and `matched_pages.pdf`. An earlier SCAT run may still have files in `products/` itself.
 
 ## Catalogs and visit lists
 
 - `tns/tns_list_trim.csv` — full public TNS object list with the columns the match uses (215,618 rows). This is the notebook input.
-- `tns/tns_public_objects.csv` — same objects, extra columns. Gitignored (over 100 MB). Not read.
+- `tns/tns_public_objects.csv` — same objects, extra columns. Gitignored (over 100 MB). Read by `review_pages.py`, not by the match.
 - `scat_dr1/scat_dr1_v2.0.0_sources.csv` — SCAT DR1 v2.0.0 source table, one row per transient, with host columns. First line is a comment. `load_scat` still reads it. The notebook does not.
 - `visit_lists/visits_A.csv` … `visits_R.csv` — commissioning visit lists (visit id, CAR, start time, filters, exposure type, WFI center, position angle).
 - `visit_lists/visits_A (1).csv` — duplicate of `visits_A.csv`. Gitignored and skipped by `load_visits`.

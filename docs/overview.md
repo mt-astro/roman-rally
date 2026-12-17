@@ -22,6 +22,8 @@ Some Dataset E visits were taken before final focus. Treat the first catalog flu
 
 Host rows are not produced. `load_scat` and the host helpers remain for the later pass.
 
+`python review_pages.py` does not query MAST. It writes `products/tns/matched_pages.pdf`, one landscape page per cutout whose object is inside 0.25 arcsec. The page is the existing stamp, the light curve when that PNG exists, and columns from `tns/tns_public_objects.csv`. `--require-lightcurve` drops stamps with fewer than two Kron points. `--limit` stops early.
+
 ## Scaling
 
 Do not query one catalog or one coadd per TNS row. The prefilter touches almost every imaging visit; the download count is the number of skycells that contain a source. Set `DATASETS=["E"]` and `CUTOUT_MAX` to a small integer for a smoke test. `products/tns/` holds the CSV, neighborhood, light-curve, and cutout PNG output. `products/` from the earlier SCAT run is left alone.
@@ -29,7 +31,7 @@ Do not query one catalog or one coadd per TNS row. The prefilter touches almost 
 ## Input files
 
 - `tns/tns_list_trim.csv` — working catalog. Columns used: name, ra, declination, type, redshift, discoverydate, discoverymag, filter (renamed to `discovery_filter`).
-- `tns/tns_public_objects.csv` — same objects, more columns. Gitignored. Not read.
+- `tns/tns_public_objects.csv` — same objects, more columns. Gitignored. `review_pages.py` reads the prefix, groups, internal names, reporters, and ADS bibcodes. The match itself still uses the trim file.
 - `scat_dr1/scat_dr1_v2.0.0_sources.csv` — optional. `load_scat` still reads it. The notebook does not.
 - `visit_lists/visits_A.csv` through `visits_R.csv` — commissioning visit lists. `visit_id` must stay a 19-digit string.
 - `tutorials/` — Nexus tutorial notebooks used as the reference for MAST, parquet catalogs, aperture columns, and cutouts. They are not imported.

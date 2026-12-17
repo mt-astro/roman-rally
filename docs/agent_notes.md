@@ -58,6 +58,10 @@ Lite cutouts do not include a photometric conversion. Limits are 5 * robust rms 
 
 `DO_CUTOUTS` defaults false. `CUTOUT_MATCH_ARCSEC` defaults to 0.25. `CUTOUT_ARCSEC` is 15, which covers the 6.5 arcsec sky annulus. The neighborhood radius stored at match time is `CUTOUT_ARCSEC / 2 + 1`. Growing the stamp after the catalog cell leaves markers missing until that visit is recomputed.
 
+## Review pages
+
+`python review_pages.py` embeds the PNGs already on disk. It does not redraw them, so a cutout style change stays invisible until that PNG is deleted and the cutout cell is rerun. The stamp is the closest catalog match. The light curve is every match inside the same separation, and the Kron axis is autoscaled. Reporter and internal-name text is clipped on the page; the dump CSV still has the full string.
+
 ## Repository
 
 `tns/tns_list_trim.csv` is the crossmatch input. `tns/tns_public_objects.csv` is the same 215,618 objects with more columns, about 118 MB, and must stay gitignored. `visit_lists/visits_A (1).csv` is an identical copy of `visits_A.csv`.
