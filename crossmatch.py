@@ -1053,6 +1053,38 @@ def load_neighborhood(outdir, fileset):
 
 _MATCH_DTYPES = {"visit_id": str, "tns_name": str, "fileset": str, "catalog_file": str}
 
+# Blank in the CSV until a cutout is written. pandas reads an all-empty
+# column as float64, then refuses to store a path or a unit string there.
+_MATCH_TEXT_COLUMNS = (
+    "sptype",
+    "subtype",
+    "type",
+    "discoverydate",
+    "discovery_filter",
+    "dataset",
+    "filters",
+    "optical_element",
+    "phot_columns",
+    "limit_unit",
+    "cutout_png",
+    "note",
+)
+
+
+def _ensure_text_column(frame, column):
+    """Store ``column`` as text when an all-blank CSV field arrived as float.
+
+    pandas reads an empty ``cutout_png`` or ``limit_unit`` column as
+    float64. Assigning a path then raises ``TypeError: Invalid value ...
+    for dtype 'float64'``.
+    """
+    if frame is None or column not in getattr(frame, "columns", []):
+        return
+    series = frame[column]
+    if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+        return
+    frame[column] = _text_series(series)
+
 
 def _as_bool(series) -> pd.Series:
     if getattr(series, "dtype", None) == bool:
@@ -1121,6 +1153,8 @@ def _load_match_table(path) -> pd.DataFrame:
         if repaired is None:
             raise exc
         frame = pd.read_csv(io.StringIO(repaired), dtype=_MATCH_DTYPES)
+    for column in _MATCH_TEXT_COLUMNS:
+        _ensure_text_column(frame, column)
     if "visit_id" in frame.columns:
         frame["visit_id"] = frame["visit_id"].map(visit_id_str)
     if "tns_name" in frame.columns:
@@ -2024,6 +2058,8 @@ def _apply_limit(table, name, role, measurement, png_path, visit_id=None):
     matched_rows = _match_source_rows(table, name, visit_id=visit_id)
     if len(matched_rows) == 0:
         return
+    for column in ("cutout_png", "limit_unit", "note"):
+        _ensure_text_column(table, column)
     for index in matched_rows.index:
         table.at[index, "cutout_png"] = str(png_path)
         table.at[index, "cutout_flux"] = measurement["cutout_flux"]
