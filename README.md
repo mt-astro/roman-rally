@@ -73,4 +73,16 @@ One page per matched object, after the light curves and cutouts exist. No MAST q
 python review_pages.py
 ```
 
-Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, `cutouts/*.png`, and `matched_pages.pdf`.
+Pan-STARRS comparison, after the FITS cutouts exist. No MAST query. Needs `panstamps` (`pip install panstamps`). One PNG per stamp that has a celestial WCS: Pan-STARRS gri on the left, Roman on the right. The JPEG is the same angular width as that stamp.
+
+```bash
+python roman_panstarrs.py
+```
+
+Combined magnitudes for those comparison objects. Same-filter visits that span less than a day are inverse-variance averaged, then 0.1 mag is added in quadrature. Absolute magnitude is the apparent magnitude minus the flat ΛCDM distance modulus (H0=70, Om0=0.3), with no K-correction. The summary is `products/tns/panstarrs/photometry.csv`. `photometry_visits.csv` beside it is one row per visit, with the visit id and that visit's magnitude when a Kron measurement exists.
+
+```bash
+python panstarrs_photometry.py
+```
+
+Outputs land in `products/tns/` (gitignored): `candidates.csv`, `transient_matches.csv`, `neighborhoods/*.csv`, `lightcurves/*.png`, `cutouts/*.png`, `cutouts/*.fits`, `panstarrs/*.png`, `panstarrs/photometry.csv`, `panstarrs/photometry_visits.csv`, and `matched_pages.pdf`.
